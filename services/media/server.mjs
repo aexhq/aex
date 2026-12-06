@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { addAbortSignal } from 'node:stream';
 import { maxBytes, renderPDF } from './render.mjs';
 
 export function mediaServer({ token, attachmentOrigin, publicOrigin, render = renderPDF, fetcher = fetch, now = Date.now }) {
@@ -30,16 +31,16 @@ export function mediaServer({ token, attachmentOrigin, publicOrigin, render = re
     }
     if(req.method!=='POST' || req.url!=='/render')return send(404,{error:'not_found'});
     const uid=uids.pop();if(uid===undefined || retained>236*1024*1024) {if(uid!==undefined)uids.push(uid);return send(503,{error:'capacity'});}
-    const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),60000);
-    res.on('close',()=>controller.abort());
+    const controller=new AbortController(),abort=()=>controller.abort(),deadline=setTimeout(abort,60000);
+    res.once('close',abort);
     try {
-      const input=JSON.parse(await bounded(req,8192));
+      const input=JSON.parse(await bounded(req,8192,controller.signal));
       const scope=JSON.stringify([input.tenant,input.session]);if(deleted.has(scope))throw new Error('session media was deleted');active.set(controller,scope);
       const source=new URL(input.url);
       if(source.origin!==approved.origin || source.username || source.password || source.hash || !/^\/v1\/attachments\/att_[a-f0-9]+\/content$/.test(source.pathname) || !/^\?token=read_[a-f0-9]+$/.test(source.search))throw new Error('invalid attachment URL');
       const response=await fetcher(source,{signal:controller.signal,redirect:'error'});
       if(!response.ok || response.headers.get('content-type')!=='application/pdf')throw new Error('PDF unavailable');
-      const rendered=await render(await bounded(response.body,maxBytes),uid,controller.signal);
+      const rendered=await render(await bounded(response.body,maxBytes,controller.signal),uid,controller.signal);
       controller.signal.throwIfAborted();
       const references=rendered.map(bytes=>{
         const key=randomBytes(32).toString('hex');pages.set(key,{bytes,scope,until:now()+900000});retained+=bytes.length;
@@ -47,13 +48,35 @@ export function mediaServer({ token, attachmentOrigin, publicOrigin, render = re
       });
       send(200,references);
     } catch {if(!res.destroyed)send(400,{error:'conversion_failed'});}
-    finally {clearTimeout(deadline);active.delete(controller);uids.push(uid);}
+    finally {clearTimeout(deadline);res.off('close',abort);controller.abort();active.delete(controller);uids.push(uid);}
   });
   server.once('close',()=>clearInterval(timer));return server;
 }
-export async function bounded(stream,maximum) {
+export async function bounded(stream,maximum,signal) {
   const chunks=[];let length=0;
-  for await(const chunk of stream) {length+=chunk.length;if(length>maximum)throw new Error('byte limit exceeded');chunks.push(chunk);}
+  const append=chunk=>{length+=chunk.length;if(length>maximum)throw new Error('byte limit exceeded');chunks.push(chunk);};
+  if(typeof stream.getReader==='function') {
+    const reader=stream.getReader(),abort=()=>{void reader.cancel(signal.reason).catch(()=>{});};
+    try {
+      signal?.throwIfAborted();signal?.addEventListener('abort',abort,{once:true});
+      while(true) {
+        const {done,value}=await reader.read();
+        signal?.throwIfAborted();
+        if(done)break;
+        append(value);
+      }
+    } finally {
+      signal?.removeEventListener('abort',abort);
+      // Cancellation closes pending reads immediately; external cleanup must
+      // not keep the conversion slot or reader lock indefinitely.
+      void reader.cancel(signal?.reason).catch(()=>{});
+      reader.releaseLock();
+    }
+  } else {
+    if(signal)addAbortSignal(signal,stream);
+    for await(const chunk of stream)append(chunk);
+  }
+  signal?.throwIfAborted();
   return Buffer.concat(chunks);
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {

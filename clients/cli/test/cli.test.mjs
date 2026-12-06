@@ -48,6 +48,34 @@ test("CLI commands call shared account routes with the account credential", asyn
   } finally { await api.close(); }
 });
 
+test("payment commands preserve caller keys and do not retry an uncertain reply", { timeout: 15000 }, async () => {
+  const requests = [];
+  const api = await serve(async (request, response) => {
+    let body = ""; for await (const chunk of request) body += chunk;
+    requests.push({ path: request.url, key: request.headers["idempotency-key"], body: JSON.parse(body) });
+    response.destroy();
+  });
+  try {
+    const cases = [
+      { args: ["topup", "100", "topup-once"], path: "/v1/billing/topups", body: { amount_cents: 100 } },
+      { args: ["refund", "topup_one", "100", "refund-once"], path: "/v1/billing/refunds", body: { topup: "topup_one", amount_cents: 100 } },
+    ];
+    for (const [index, scenario] of cases.entries()) {
+      await assert.rejects(exec(process.execPath, [bin, "billing", ...scenario.args], {
+        env: { ...process.env, AEX_ACCOUNT_TOKEN: "aex_account_fixture", AEX_API_URL: api.url },
+        timeout: 5000, maxBuffer: 64 << 10,
+      }), error => {
+        assert.equal(error.code, 1);
+        assert.equal(error.stdout, "");
+        assert.match(error.stderr, /fetch failed/);
+        return true;
+      });
+      assert.equal(requests.length, index + 1);
+      assert.deepEqual(requests[index], { path: scenario.path, key: scenario.args.at(-1), body: scenario.body });
+    }
+  } finally { await api.close(); }
+});
+
 test("browser login validates state and exchanges PKCE over the public API", async () => {
   let request;
   const api = await serve(async (req, res) => {

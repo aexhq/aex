@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 export const result=value=>({content:[{type:'text',text:JSON.stringify(value)}],structured_content:value});
 export const failure=(text,unknown=false)=>({content:[{type:'text',text}],is_error:true,unknown_outcome:unknown});
@@ -28,6 +29,15 @@ export class Journal {
   }
   get(id){const row=this.db.prepare('SELECT value FROM jobs WHERE id=?').get(id);return row?JSON.parse(row.value):undefined;}
   set(id,value){if(value.grant && this.get(`revoked:${value.grant}`))throw new Error('tool binding was revoked');this.db.prepare('INSERT INTO jobs(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=EXCLUDED.value').run(id,JSON.stringify(value));}
+  compareExchange(id,expected,value){
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if(value.grant && this.get(`revoked:${value.grant}`))throw new Error('tool binding was revoked');
+      const exchanged=isDeepStrictEqual(this.get(id)??null,JSON.parse(JSON.stringify(expected)));
+      if(exchanged)this.set(id,value);
+      this.db.exec('COMMIT');return exchanged;
+    } catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
   values(){return this.db.prepare('SELECT value FROM jobs').all().map(row=>JSON.parse(row.value));}
   delete(id){this.db.prepare('DELETE FROM jobs WHERE id=?').run(id);}
   completion(verifier){const row=this.db.prepare("SELECT value FROM jobs WHERE json_extract(value,'$.verifier')=?").get(verifier);return row?JSON.parse(row.value):undefined;}
@@ -38,6 +48,7 @@ export class RemoteJournal {
   constructor(control){this.control=control;}
   async get(id){return await this.control('journal',{action:'get',id})??undefined;}
   set(id,value){return this.control('journal',{action:'set',id,value});}
+  compareExchange(id,expected,value){return this.control('journal',{action:'compare_exchange',id,expected,value});}
   async completion(verifier){return await this.control('journal',{action:'completion',verifier})??undefined;}
   delete(id){return this.control('journal',{action:'delete',id});}
   deleteGrant(grant){return this.control('journal',{action:'delete_grant',grant});}

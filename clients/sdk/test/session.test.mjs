@@ -51,3 +51,166 @@ test("typed sends exclude submit and release ownership after validation", async 
 
   await client.close();
 });
+
+test("concurrent turn waits correlate outcomes and cancel without replaying accepted inputs", { timeout: 5000 }, async t => {
+  const ready = Promise.withResolvers();
+  const pending = new Map(), sent = [];
+  const controllers = Array.from({ length: 32 }, () => new AbortController());
+  t.after(() => controllers.forEach(controller => controller.abort()));
+  let reads = 0, summaries = 0;
+  const session = new AexSessionHandle({
+    async send(id, input, signal) {
+      signal.throwIfAborted();
+      sent.push({ id, input });
+      return { id: input.text, cursor: `accepted:${input.text}` };
+    },
+    history(id, after, limit, signal) {
+      assert.equal(id, "session");
+      assert.equal(limit, 1000);
+      const input = after.slice("accepted:".length), result = Promise.withResolvers();
+      const abort = () => result.reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      pending.set(input, result);
+      if (++reads === controllers.length) ready.resolve();
+      return result.promise.finally(() => {
+        signal.removeEventListener("abort", abort);
+        pending.delete(input);
+      });
+    },
+    async get() { summaries++; return { id: "session", status: "idle" }; },
+    async interrupt() { assert.fail("cancelling a wait must not replay or interrupt an accepted action"); },
+  }, { id: "session", status: "idle" });
+  const outcomes = controllers.map((controller, index) =>
+    session.send(`input-${index}`, { signal: controller.signal, idempotencyKey: `once-${index}` })
+      .then(value => ({ value }), error => ({ error })));
+  await ready.promise;
+  for (const [index, controller] of controllers.entries()) {
+    if (index % 2 === 0) {
+      controller.abort();
+      continue;
+    }
+    const input = `input-${index}`;
+    pending.get(input).resolve({ events: [
+      { input_id: "unrelated", type: "session.error", data: { message: "other turn" } },
+      { input_id: input, type: "assistant.message", data: { text: `answer-${index}` } },
+      { input_id: input, type: "session.status", data: { status: "idle" } },
+    ], next_cursor: `done:${input}` });
+  }
+  const results = await Promise.all(outcomes);
+  for (const [index, result] of results.entries()) {
+    if (index % 2 === 0) assert.equal(result.error?.name, "AbortError");
+    else {
+      assert.equal(result.value.input_id, `input-${index}`);
+      assert.equal(result.value.output, `answer-${index}`);
+      assert.equal(result.value.events.length, 2);
+    }
+  }
+  assert.equal(pending.size, 0);
+  assert.equal(reads, 32);
+  assert.equal(summaries, 16);
+  assert.deepEqual(sent.map(({ input }) => input.key), controllers.map((_, index) => `once-${index}`));
+  assert.equal((await session.submit("after-drain", { signal: new AbortController().signal })).id, "after-drain");
+  assert.equal(sent.length, 33);
+});
+
+test("retained successful outcomes survive pagination and later session termination", async t => {
+  for (const status of ["closed", "interrupted", "failed"]) {
+    await t.test(status, async () => {
+      const cursors = [];
+      let summaries = 0;
+      const session = new AexSessionHandle({
+        async history(id, after) {
+          assert.equal(id, "session");
+          cursors.push(after);
+          if (!after) return {
+            events: Array.from({ length: 1000 }, () => ({
+              input_id: "another-input", type: "session.error", data: { message: "unrelated" },
+            })),
+            next_cursor: "older-page",
+          };
+          assert.equal(after, "older-page");
+          return { events: [
+            { input_id: "input", type: "assistant.message", data: { text: "retained answer" } },
+            { input_id: "input", type: "session.status", data: { status: "idle" } },
+          ], next_cursor: "done" };
+        },
+        async get() { summaries++; return { id: "session", status }; },
+        async send() { assert.fail("outcome recovery must not submit an action"); },
+      }, { id: "session", status });
+      const result = await session.outcome("input");
+      assert.equal(result.output, "retained answer");
+      assert.equal(result.session.status, status);
+      assert.equal(result.events.length, 2);
+      assert.deepEqual(cursors, ["", "older-page"]);
+      assert.equal(summaries, 1);
+    });
+  }
+});
+
+test("outcome catches completion between history and terminal session status", async () => {
+  let completed = false, summaries = 0;
+  const cursors = [];
+  const session = new AexSessionHandle({
+    async history(id, after) {
+      cursors.push(after);
+      return { events: completed ? [
+        { input_id: "input", type: "assistant.message", data: { text: "raced answer" } },
+        { input_id: "input", type: "session.status", data: { status: "idle" } },
+      ] : [], next_cursor: completed ? "done" : "" };
+    },
+    async get() { completed = true; summaries++; return { id: "session", status: "closed" }; },
+    async send() { assert.fail("catch-up must not replay accepted input"); },
+  }, { id: "session", status: "running" });
+  assert.equal((await session.outcome("input")).output, "raced answer");
+  assert.deepEqual(cursors, ["", ""]);
+  assert.equal(summaries, 2);
+});
+
+test("missing terminal evidence fails after one final catch-up", async () => {
+  let histories = 0, summaries = 0;
+  const session = new AexSessionHandle({
+    async history() { histories++; return { events: [], next_cursor: "" }; },
+    async get() { summaries++; return { id: "session", status: "closed" }; },
+    async send() { assert.fail("missing evidence must not trigger resubmission"); },
+  }, { id: "session", status: "closed" });
+  await assert.rejects(session.outcome("input"), /turn outcome unavailable/);
+  assert.equal(histories, 2);
+  assert.equal(summaries, 1);
+});
+
+test("the final outcome catch-up remains cancellable", { timeout: 5000 }, async t => {
+  const controller = new AbortController(), reading = Promise.withResolvers();
+  t.after(() => controller.abort());
+  let histories = 0;
+  const session = new AexSessionHandle({
+    async history(id, after, limit, signal) {
+      if (++histories === 1) return { events: [], next_cursor: "" };
+      return new Promise((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        reading.resolve();
+        if (signal.aborted) abort();
+      });
+    },
+    async get() { return { id: "session", status: "closed" }; },
+    async send() { assert.fail("cancellation must not replay accepted input"); },
+  }, { id: "session", status: "running" });
+  const result = assert.rejects(session.outcome("input", { signal: controller.signal }), { name: "AbortError" });
+  await reading.promise;
+  controller.abort();
+  await result;
+  assert.equal(histories, 2);
+});
+
+test("a full history page without cursor progress fails instead of looping", async () => {
+  const session = new AexSessionHandle({
+    async history() { return {
+      events: Array.from({ length: 1000 }, () => ({
+        input_id: "another-input", type: "session.status", data: { status: "idle" },
+      })),
+      next_cursor: "stalled",
+    }; },
+    async get() { assert.fail("a stalled full page is not an authoritative status snapshot"); },
+  }, { id: "session", status: "running" });
+  await assert.rejects(session.outcome("input", { after: "stalled" }), /history did not advance/);
+});

@@ -253,6 +253,89 @@ fn checkout_event(
 ) -> serde_json::Value {
     json!({"id":id,"type":kind,"data":{"object":{"id":format!("cs_{topup}"),"mode":"payment","amount_total":1000,"currency":"usd","payment_status":status,"payment_intent":format!("pi_{topup}"),"metadata":{"aex_topup":topup,"aex_account":account}}}})
 }
+
+#[tokio::test]
+async fn concurrent_payment_replay_recovers_a_receipt_outage_without_repeating_credit() {
+    let (directory, mut app, account) = app().await;
+    pending_topup(&app, &account, "receipt-outage").await;
+    let paid = checkout_event(
+        &account,
+        "receipt-outage",
+        "paid",
+        "evt_receipt_outage",
+        "checkout.session.async_payment_succeeded",
+    );
+    sqlx::query("CREATE FUNCTION reject_payment_receipt_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected payment receipt outage'; END; $$")
+        .execute(&app.store.0).await.unwrap();
+    sqlx::query("CREATE TRIGGER payment_receipt_fixture BEFORE INSERT ON payment_events FOR EACH ROW EXECUTE FUNCTION reject_payment_receipt_fixture()")
+        .execute(&app.store.0).await.unwrap();
+    for outage in [true, false] {
+        if !outage {
+            sqlx::query("DROP TRIGGER payment_receipt_fixture ON payment_events")
+                .execute(&app.store.0)
+                .await
+                .unwrap();
+            sqlx::query("DROP FUNCTION reject_payment_receipt_fixture()")
+                .execute(&app.store.0)
+                .await
+                .unwrap();
+        }
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(33));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let app = app.clone();
+            let paid = paid.clone();
+            let start = start.clone();
+            tasks.spawn(async move {
+                start.wait().await;
+                payments::event(&app, &paid).await
+            });
+        }
+        start.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(result) = tasks.join_next().await {
+                assert_eq!(result.unwrap().is_err(), outage);
+            }
+        })
+        .await
+        .unwrap();
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM payment_events WHERE id='evt_receipt_outage'")
+                .fetch_one(&app.store.0)
+                .await
+                .unwrap();
+        assert_eq!(receipts, i64::from(!outage));
+        let ledger: (i64, i64) = sqlx::query_as(
+            "SELECT count(*),sum(delta)::bigint FROM credit_ledger WHERE account=$1 AND kind='topup'",
+        )
+        .bind(&account)
+        .fetch_one(&app.store.0)
+        .await
+        .unwrap();
+        assert_eq!(ledger, (1, 10_000_000));
+        assert_eq!(
+            billing::wallet(&app, &account)
+                .await
+                .unwrap()
+                .balance_micro_usd,
+            10_000_000
+        );
+    }
+    app.store.0.close().await;
+    app.store = aex_server::store::Store::open(&common::database(directory.path()).await)
+        .await
+        .unwrap();
+    payments::event(&app, &paid).await.unwrap();
+    assert_eq!(
+        billing::wallet(&app, &account)
+            .await
+            .unwrap()
+            .balance_micro_usd,
+        10_000_000
+    );
+    app.store.0.close().await;
+}
+
 #[tokio::test]
 async fn paid_webhooks_credit_once_ignore_delayed_expiry_and_refunds_settle_only_at_terminal_state()
 {
@@ -346,6 +429,81 @@ async fn paid_webhooks_credit_once_ignore_delayed_expiry_and_refunds_settle_only
 }
 
 #[tokio::test]
+async fn distinct_concurrent_refund_receipts_release_one_hold_and_preserve_terminal_state() {
+    let (_directory, app, account) = app().await;
+    pending_topup(&app, &account, "payment").await;
+    payments::event(
+        &app,
+        &checkout_event(
+            &account,
+            "payment",
+            "paid",
+            "paid",
+            "checkout.session.completed",
+        ),
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO credit_refunds(id,account,topup,client_key,amount_cents,state,created) VALUES('refund_1',$1,'payment','r',500,'creating',$2)")
+        .bind(&account).bind(now()).execute(&app.store.0).await.unwrap();
+    sqlx::query("UPDATE wallets SET reserved=5000000 WHERE account=$1")
+        .bind(&account)
+        .execute(&app.store.0)
+        .await
+        .unwrap();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(33));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..32 {
+        let app = app.clone();
+        let start = start.clone();
+        tasks.spawn(async move {
+            let event = json!({"id":format!("refund_event_{index}"),"type":"refund.updated","data":{"object":{
+                "id":"re_1","amount":500,"currency":"usd","payment_intent":"pi_payment",
+                "status":if index % 2 == 0 {"pending"} else {"succeeded"},
+                "metadata":{"aex_refund":"refund_1"}
+            }}});
+            start.wait().await;
+            payments::event(&app, &event).await
+        });
+    }
+    start.wait().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let wallet = billing::wallet(&app, &account).await.unwrap();
+    assert_eq!(
+        (wallet.balance_micro_usd, wallet.reserved_micro_usd),
+        (5_000_000, 0)
+    );
+    let financial: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(delta)::bigint FROM credit_ledger WHERE account=$1 AND kind='refund'",
+    )
+    .bind(&account)
+    .fetch_one(&app.store.0)
+    .await
+    .unwrap();
+    assert_eq!(financial, (1, -5_000_000));
+    let state: (String, i64) = sqlx::query_as(
+        "SELECT r.state,t.refunded_cents FROM credit_refunds r JOIN topups t ON t.id=r.topup WHERE r.id='refund_1'",
+    )
+    .fetch_one(&app.store.0)
+    .await
+    .unwrap();
+    assert_eq!(state, ("succeeded".into(), 500));
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM payment_events WHERE kind='refund.updated'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+    assert_eq!(receipts, 32);
+    app.store.0.close().await;
+}
+
+#[tokio::test]
 async fn dispute_callbacks_preserve_negative_balances_suspend_new_spend_and_restore_once() {
     let (_dir, app, account) = app().await;
     pending_topup(&app, &account, "payment").await;
@@ -400,6 +558,61 @@ async fn dispute_callbacks_preserve_negative_balances_suspend_new_spend_and_rest
     let wallet = billing::wallet(&app, &account).await.unwrap();
     assert!(!wallet.suspended);
     assert_eq!(wallet.balance_micro_usd, 1_000_000);
+}
+
+#[tokio::test]
+async fn reordered_disputes_do_not_restore_funds_early_or_unsuspend_other_disputes() {
+    let (_directory, app, account) = app().await;
+    pending_topup(&app, &account, "payment").await;
+    payments::event(
+        &app,
+        &checkout_event(
+            &account,
+            "payment",
+            "paid",
+            "paid",
+            "checkout.session.completed",
+        ),
+    )
+    .await
+    .unwrap();
+    for (event, dispute, restored, balance, suspended) in [
+        ("restore-a", "dp_a", true, 10_000_000, false),
+        ("withdraw-b", "dp_b", false, 0, true),
+        ("withdraw-a", "dp_a", false, 0, true),
+        ("withdraw-a-again", "dp_a", false, 0, true),
+        ("restore-b", "dp_b", true, 10_000_000, false),
+        ("restore-b-again", "dp_b", true, 10_000_000, false),
+    ] {
+        let kind = if restored {
+            "charge.dispute.funds_reinstated"
+        } else {
+            "charge.dispute.funds_withdrawn"
+        };
+        payments::event(
+            &app,
+            &json!({"id":event,"type":kind,"data":{"object":{
+                "id":dispute,"payment_intent":"pi_payment","amount":1000,"currency":"usd"
+            }}}),
+        )
+        .await
+        .unwrap();
+        let wallet = billing::wallet(&app, &account).await.unwrap();
+        assert_eq!(
+            (wallet.balance_micro_usd, wallet.suspended),
+            (balance, suspended),
+            "{event}"
+        );
+    }
+    let reversals: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(delta)::bigint FROM credit_ledger WHERE account=$1 AND kind IN ('reversal','adjustment')",
+    )
+    .bind(&account)
+    .fetch_one(&app.store.0)
+    .await
+    .unwrap();
+    assert_eq!(reversals, (4, 0));
+    app.store.0.close().await;
 }
 
 #[tokio::test]
