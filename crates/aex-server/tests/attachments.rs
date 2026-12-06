@@ -15,7 +15,7 @@ use axum::{
 };
 use futures_util::future::BoxFuture;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -341,6 +341,323 @@ fn read_path(attachment: &Attachment) -> String {
 const UPLOAD: &str = "/v1/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/attachments";
 const PDF: &[u8] = b"%PDF-1.7\nfixture";
 
+struct SelectiveDelete {
+    inner: Arc<Objects>,
+    failing_keys: HashSet<String>,
+    fail: AtomicBool,
+    stall: bool,
+    attempts: Mutex<Vec<String>>,
+}
+
+impl Storage for SelectiveDelete {
+    fn put_new<'a>(
+        &'a self,
+        key: &'a str,
+        kind: &'a str,
+        bytes: Bytes,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.inner.put_new(key, kind, bytes)
+    }
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<ObjectStream>> {
+        self.inner.get(key)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.attempts.lock().unwrap().push(key.into());
+            if self.failing_keys.contains(key) && self.fail.load(Ordering::SeqCst) {
+                if self.stall {
+                    std::future::pending::<()>().await;
+                }
+                return Err(Error::ambiguous());
+            }
+            self.inner.delete(key).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cleanup_isolates_failed_objects_and_resumes_after_a_stalled_object() {
+    for stall in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, objects, _, token, _) = fixture(directory.path()).await;
+        Arc::make_mut(&mut app.config).limits.usage_max_age_secs = 2;
+        for key in ["one", "two"] {
+            attachment(call(&app, Method::POST, UPLOAD, Some(&token), key, PDF).await).await;
+        }
+        app.store
+            .mark_deleting("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .await
+            .unwrap();
+        let ordered: Vec<String> =
+            sqlx::query_scalar("SELECT object_key FROM attachments ORDER BY expires_at,id")
+                .fetch_all(&app.store.0)
+                .await
+                .unwrap();
+        let storage = Arc::new(SelectiveDelete {
+            inner: objects.clone(),
+            failing_keys: [ordered[0].clone()].into(),
+            fail: AtomicBool::new(true),
+            stall,
+            attempts: Mutex::new(Vec::new()),
+        });
+        app.attachment_storage = Some(storage.clone());
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            attachments::maintain(&app),
+        )
+        .await
+        .expect("cleanup exceeded its maintenance budget")
+        .unwrap();
+        assert_eq!(first.failed, 1);
+        if stall {
+            assert_eq!(first.deleted, 0);
+            let next = attachments::maintain(&app).await.unwrap();
+            assert_eq!((next.deleted, next.failed), (1, 0));
+        } else {
+            assert_eq!(first.deleted, 1);
+        }
+        assert_eq!(*storage.attempts.lock().unwrap(), ordered);
+        assert_eq!(objects.bytes.lock().unwrap().len(), 1);
+        assert!(objects.bytes.lock().unwrap().contains_key(&ordered[0]));
+        storage.fail.store(false, Ordering::SeqCst);
+        let recovered = attachments::maintain(&app).await.unwrap();
+        assert_eq!((recovered.deleted, recovered.failed), (1, 0));
+        assert!(objects.bytes.lock().unwrap().is_empty());
+        app.store.0.close().await;
+    }
+}
+
+#[tokio::test]
+async fn repeated_cleanup_timeouts_do_not_exhaust_the_connection_pool() {
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, objects, account, token, _) = fixture(directory.path()).await;
+    Arc::make_mut(&mut app.config).limits.usage_max_age_secs = 2;
+    attachment(call(&app, Method::POST, UPLOAD, Some(&token), "locked", PDF).await).await;
+    app.store
+        .mark_deleting("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .await
+        .unwrap();
+    let mut held = app.store.0.begin().await.unwrap();
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(&account)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut completed_passes = 0;
+    for _ in 0..8 {
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), attachments::maintain(&app)).await;
+        if let Ok(Ok(cleanup)) = result {
+            if cleanup.deleted != 0 || cleanup.failed != 1 {
+                break;
+            }
+            completed_passes += 1;
+        } else {
+            break;
+        }
+    }
+    let capacity = tokio::time::timeout(
+        Duration::from_secs(2),
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&app.store.0),
+    )
+    .await;
+    held.rollback().await.unwrap();
+    let recovered = attachments::maintain(&app).await.unwrap();
+    app.store.0.close().await;
+    assert_eq!(
+        completed_passes, 8,
+        "timed-out cleanup stranded connections before completing later passes"
+    );
+    assert!(
+        matches!(capacity, Ok(Ok(1))),
+        "failed cleanup exhausted the pool: {capacity:?}"
+    );
+    assert_eq!((recovered.deleted, recovered.failed), (1, 0));
+    assert!(objects.bytes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_cleanup_batches_do_not_starve_later_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, objects, _, token, _) = fixture(directory.path()).await;
+    Arc::make_mut(&mut app.config)
+        .attachments
+        .as_mut()
+        .unwrap()
+        .count_per_account = 128;
+    for index in 0..101 {
+        attachment(
+            call(
+                &app,
+                Method::POST,
+                UPLOAD,
+                Some(&token),
+                &format!("file-{index}"),
+                PDF,
+            )
+            .await,
+        )
+        .await;
+    }
+    app.store
+        .mark_deleting("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .await
+        .unwrap();
+    let ordered: Vec<String> =
+        sqlx::query_scalar("SELECT object_key FROM attachments ORDER BY expires_at,id")
+            .fetch_all(&app.store.0)
+            .await
+            .unwrap();
+    let storage = Arc::new(SelectiveDelete {
+        inner: objects.clone(),
+        failing_keys: ordered[..100].iter().cloned().collect(),
+        fail: AtomicBool::new(true),
+        stall: false,
+        attempts: Mutex::new(Vec::new()),
+    });
+    app.attachment_storage = Some(storage.clone());
+    let first = attachments::maintain(&app).await.unwrap();
+    assert_eq!((first.deleted, first.failed), (0, 100));
+    let next = attachments::maintain(&app).await.unwrap();
+    assert_eq!((next.deleted, next.failed), (1, 0));
+    assert!(!objects.bytes.lock().unwrap().contains_key(&ordered[100]));
+    assert_eq!(storage.attempts.lock().unwrap().len(), 101);
+    storage.fail.store(false, Ordering::SeqCst);
+    let recovered = attachments::maintain(&app).await.unwrap();
+    assert_eq!((recovered.deleted, recovered.failed), (100, 0));
+    assert!(objects.bytes.lock().unwrap().is_empty());
+    app.store.0.close().await;
+}
+
+#[tokio::test]
+async fn an_active_upload_does_not_block_independent_cleanup_or_lose_its_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, objects, _, token, _) = fixture(directory.path()).await;
+    let first =
+        attachment(call(&app, Method::POST, UPLOAD, Some(&token), "first", PDF).await).await;
+    objects.written.notified().await;
+    let principal = app.store.principal(&token).await.unwrap();
+    attachments::revoke(
+        &app,
+        &principal,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &first.id,
+    )
+    .await
+    .unwrap();
+    objects.pause_put.store(true, Ordering::SeqCst);
+    let upload = tokio::spawn({
+        let app = app.clone();
+        let token = token.clone();
+        async move { call(&app, Method::POST, UPLOAD, Some(&token), "second", PDF).await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        objects.written.notified(),
+    )
+    .await
+    .unwrap();
+    let cleanup = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        attachments::maintain(&app),
+    )
+    .await;
+    let active = !upload.is_finished();
+    let first_remained = objects
+        .bytes
+        .lock()
+        .unwrap()
+        .contains_key(&format!("attachments/{}", first.id));
+    objects.resume.notify_one();
+    let second = attachment(upload.await.unwrap()).await;
+    let cleanup = cleanup
+        .expect("an unrelated upload blocked maintenance")
+        .unwrap();
+    assert_eq!((cleanup.deleted, cleanup.failed), (1, 0));
+    assert!(active);
+    assert!(!first_remained);
+    assert!(
+        objects
+            .bytes
+            .lock()
+            .unwrap()
+            .contains_key(&format!("attachments/{}", second.id))
+    );
+    assert_eq!(
+        call(&app, Method::GET, &read_path(&second), None, "", b"")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    app.store.0.close().await;
+}
+
+#[tokio::test]
+async fn cleanup_protects_a_revoked_inflight_grant_but_not_unrelated_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, objects, _, token, _) = fixture(directory.path()).await;
+    let first =
+        attachment(call(&app, Method::POST, UPLOAD, Some(&token), "first", PDF).await).await;
+    objects.written.notified().await;
+    let principal = app.store.principal(&token).await.unwrap();
+    attachments::revoke(
+        &app,
+        &principal,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &first.id,
+    )
+    .await
+    .unwrap();
+    let grant = call(
+        &app,
+        Method::POST,
+        "/v1/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/attachment-grants",
+        Some(&token),
+        "grant",
+        br#"{"content_type":"application/pdf","bytes":12}"#,
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::CREATED);
+    let grant: serde_json::Value =
+        serde_json::from_slice(&to_bytes(grant.into_body(), 4096).await.unwrap()).unwrap();
+    let id = grant["id"].as_str().unwrap();
+    objects.pause_put.store(true, Ordering::SeqCst);
+    let upload = tokio::spawn({
+        let app = app.clone();
+        let token = grant["token"].as_str().unwrap().to_owned();
+        let path = format!("/v1/attachments/{id}/upload");
+        async move { call(&app, Method::PUT, &path, Some(&token), "", b"%PDF-1.7\nabc").await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        objects.written.notified(),
+    )
+    .await
+    .unwrap();
+    attachments::revoke(&app, &principal, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", id)
+        .await
+        .unwrap();
+    let cleanup = attachments::maintain(&app).await.unwrap();
+    let protected = objects
+        .bytes
+        .lock()
+        .unwrap()
+        .contains_key(&format!("attachments/{id}"));
+    objects.resume.notify_one();
+    let uploaded = upload.await.unwrap();
+    assert_eq!((cleanup.deleted, cleanup.failed), (1, 0));
+    assert!(
+        protected,
+        "cleanup removed an object while its upload was active"
+    );
+    assert_eq!(uploaded.status(), StatusCode::CONFLICT);
+    assert_eq!(attachments::maintain(&app).await.unwrap().deleted, 1);
+    assert!(objects.bytes.lock().unwrap().is_empty());
+    app.store.0.close().await;
+}
+
 #[tokio::test]
 async fn prepaid_attachments_enforce_total_cost_and_download_allowance_then_release_unused_credit()
 {
@@ -545,6 +862,8 @@ async fn session_deletion_during_upload_prevents_publication_and_maintenance_def
         .mark_deleting("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         .await
         .unwrap();
+    assert_eq!(attachments::maintain(&app).await.unwrap().deleted, 0);
+    assert_eq!(objects.bytes.lock().unwrap().len(), 1);
     objects.resume.notify_one();
     assert_eq!(running.await.unwrap().status(), StatusCode::CONFLICT);
     let state: String = sqlx::query_scalar("SELECT state FROM attachments")

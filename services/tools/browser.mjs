@@ -18,15 +18,18 @@ export class Browsers {
     } finally {this.active.delete(request.call_id);controller.abort();}
   }
   async maintain() {
-    const pending=await this.control('pending');
+    const pending=await this.control('pending'),errors=[];
     for(const grant of pending.grants)if(grant.provider==='browser') {
-      await this.journal.set(`revoked:${grant.authorization}`,{id:`revoked:${grant.authorization}`,phase:'revoked'});
-      for(const pending of this.active.values())if(pending.grant===grant.authorization)pending.controller.abort();
-      if(await this.journal.get(grant.authorization)) {
-        const result=await this.call({tenant_id:grant.tenant,session_id:grant.session,call_id:`cleanup:${grant.authorization}`,arguments:{action:'close'}},AbortSignal.timeout(30000));
-        if(result.is_error)throw new Error('browser cleanup failed');await this.journal.delete(grant.authorization);
-      }
-      await this.control('cleaned',{authorization:grant.authorization,tenant:grant.tenant,session:grant.session});
+      try {
+        await this.journal.set(`revoked:${grant.authorization}`,{id:`revoked:${grant.authorization}`,phase:'revoked'});
+        for(const pending of this.active.values())if(pending.grant===grant.authorization)pending.controller.abort();
+        if(await this.journal.get(grant.authorization)) {
+          const result=await this.call({tenant_id:grant.tenant,session_id:grant.session,call_id:`cleanup:${grant.authorization}`,arguments:{action:'close'}},AbortSignal.timeout(30000));
+          if(result.is_error)throw new Error('browser cleanup failed');await this.journal.delete(grant.authorization);
+        }
+        await this.control('cleaned',{authorization:grant.authorization,tenant:grant.tenant,session:grant.session});
+      } catch(error){errors.push(error);}
     }
+    if(errors.length)throw new AggregateError(errors,'browser cleanup failed');
   }
 }

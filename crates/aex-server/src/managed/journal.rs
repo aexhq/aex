@@ -8,11 +8,27 @@ use serde_json::Value;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    Get { id: String },
-    Set { id: String, value: Value },
-    Completion { verifier: String },
-    Delete { id: String },
-    DeleteGrant { grant: String },
+    Get {
+        id: String,
+    },
+    Set {
+        id: String,
+        value: Value,
+    },
+    CompareExchange {
+        id: String,
+        expected: Value,
+        value: Value,
+    },
+    Completion {
+        verifier: String,
+    },
+    Delete {
+        id: String,
+    },
+    DeleteGrant {
+        grant: String,
+    },
 }
 pub async fn handle(
     State(app): State<App>,
@@ -36,21 +52,17 @@ pub async fn handle(
             .await?
         }
         Action::Set { id, value } => {
-            let mut tx = app.store.0.begin().await?;
-            if let Some(grant) = value.get("grant").and_then(Value::as_str) {
-                let revoked = sqlx::query_scalar::<_, bool>(
-                    "SELECT revoked FROM tool_grants WHERE id=$1 FOR UPDATE",
-                )
-                .bind(grant)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if revoked != Some(false) {
-                    return Err(crate::error::Error::conflict("tool binding was revoked"));
-                }
-            }
-            sqlx::query("INSERT INTO tool_service_jobs(id,value) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET value=EXCLUDED.value").bind(id).bind(value.to_string()).execute(&mut *tx).await?;
-            tx.commit().await?;
+            write(&app, &id, &value, None).await?;
             None
+        }
+        Action::CompareExchange {
+            id,
+            expected,
+            value,
+        } => {
+            return Ok(Json(Value::Bool(
+                write(&app, &id, &value, Some(&expected)).await?,
+            )));
         }
         Action::Delete { id } => {
             sqlx::query("DELETE FROM tool_service_jobs WHERE id=$1")
@@ -73,4 +85,34 @@ pub async fn handle(
             .transpose()?
             .unwrap_or(Value::Null),
     ))
+}
+
+async fn write(app: &App, id: &str, value: &Value, expected: Option<&Value>) -> Result<bool> {
+    let mut tx = app.store.0.begin().await?;
+    if let Some(grant) = value.get("grant").and_then(Value::as_str) {
+        let revoked =
+            sqlx::query_scalar::<_, bool>("SELECT revoked FROM tool_grants WHERE id=$1 FOR UPDATE")
+                .bind(grant)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if revoked != Some(false) {
+            return Err(crate::error::Error::conflict("tool binding was revoked"));
+        }
+    }
+    let updated = match expected {
+        None => {
+            sqlx::query("INSERT INTO tool_service_jobs(id,value) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET value=EXCLUDED.value")
+                .bind(id).bind(value.to_string()).execute(&mut *tx).await?
+        }
+        Some(Value::Null) => {
+            sqlx::query("INSERT INTO tool_service_jobs(id,value) VALUES($1,$2) ON CONFLICT(id) DO NOTHING")
+                .bind(id).bind(value.to_string()).execute(&mut *tx).await?
+        }
+        Some(expected) => {
+            sqlx::query("UPDATE tool_service_jobs SET value=$2 WHERE id=$1 AND value::jsonb=$3::jsonb")
+                .bind(id).bind(value.to_string()).bind(expected.to_string()).execute(&mut *tx).await?
+        }
+    };
+    tx.commit().await?;
+    Ok(updated.rows_affected() == 1)
 }

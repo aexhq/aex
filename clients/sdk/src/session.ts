@@ -42,8 +42,10 @@ export class AexSessionHandle {
     const signal = options.signal ?? AbortSignal.timeout(300000);
     const events: Event[] = [];
     let cursor = options.after ?? "";
+    let finalCatchUp = false;
     for (;;) {
       signal.throwIfAborted();
+      const previous = cursor;
       const page = await this.client.history(this.id, cursor, 1000, signal);
       cursor = page.next_cursor;
       for (const event of page.events) {
@@ -58,10 +60,18 @@ export class AexSessionHandle {
           return { input_id: input, session: this.state, events, output: typeof message?.text === "string" ? message.text : undefined };
         }
       }
+      if (page.events.length === 1000) {
+        if (cursor === previous) throw new Error("session history did not advance");
+        continue;
+      }
+      if (finalCatchUp) throw new Error("turn outcome unavailable after interruption or recovery");
       const current = await this.client.get(this.id, signal);
       this.state = current;
-      if (["interrupted", "failed", "closed"].includes(current.status)) throw new Error("turn outcome unavailable after interruption or recovery");
-      if (page.events.length === 1000) continue;
+      if (["interrupted", "failed", "closed"].includes(current.status)) {
+        // Completion can commit between the history snapshot and this status read.
+        finalCatchUp = true;
+        continue;
+      }
       await new Promise<void>((resolve, reject) => {
         const abort = () => { clearTimeout(timer); reject(signal.reason); };
         const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, 100);

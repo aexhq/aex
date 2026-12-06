@@ -47,7 +47,17 @@ export function toolServer({token,control,providers,capacity=16}) {
     } catch {const value=failure('tool request failed; remote outcome may be unknown',true);if(res.headersSent){if(!res.destroyed)res.end(`event: result\ndata: ${JSON.stringify(value)}\n\n`);}else send(200,value);}
     finally {clearTimeout(timer);active--;}
   });
-  server.maintain=async task=>{if(paused)return;active++;try{await task();}finally{active--;}};
+  server.maintain=async()=>{
+    if(paused)return;
+    active++;
+    try {
+      const errors=[];
+      for(const provider of Object.values(providers)) {
+        try {await provider.maintain?.(control);}catch(error){errors.push(error);}
+      }
+      if(errors.length)throw new AggregateError(errors,'tool maintenance failed');
+    } finally {active--;}
+  };
   return server;
 }
 
@@ -64,6 +74,6 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   else throw new Error('one installed tool service mode is required');
   const server=toolServer({token,control,providers});server.listen(Number(process.env.AEX_TOOL_PORT??8084),'127.0.0.1');
   let maintaining=Promise.resolve();
-  const timer=setInterval(()=>{maintaining=maintaining.then(()=>server.maintain(async()=>{await providers.sandbox?.maintain();await providers.application?.maintain(control);await providers.browser?.maintain();})).catch(()=>console.error(JSON.stringify({event:'tool_maintenance_failed'})));},10000);
+  const timer=setInterval(()=>{maintaining=maintaining.then(()=>server.maintain()).catch(()=>console.error(JSON.stringify({event:'tool_maintenance_failed'})));},10000);
   for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{clearInterval(timer);server.close(()=>{maintaining.finally(()=>journal.close());});});
 }
