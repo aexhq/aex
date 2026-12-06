@@ -3,7 +3,7 @@
 Run hosted agents with your own model key and application tools. Requires Node.js 24. Browser usage uses scoped access and an explicit user gesture.
 
 ```sh
-npm install @aexhq/sdk@1.1.0
+npm install @aexhq/sdk@1.1.1
 ```
 
 The [quickstart](../../docs/quickstart.md) includes a complete example. This SDK composes Brain 2.3.0's client and neutral contracts; Aex adds account policy, attachments, billing, browser grants and validated typed answers.
@@ -21,6 +21,6 @@ try {
 
 `Tool({name,description,input_schema,run})` runs in its connected declaring process. Return JSON from `run`; use its signal for cancellation. Explicitly `rebind(tools)` after reconnecting. `close()` disposes callback connections; session `close()` retains history and `delete()` waits for cleanup.
 
-For structured output, install Zod 4.4.3 and pass `{output:{type:z.object(...),maxRetries:2}}` to `send`. The SDK validates the final assistant message and can request bounded corrective turns. Provider errors and missing answers fail explicitly. Corrective inference is billable.
+For structured output, install Zod 4.6.7 and pass `{output:{type:z.object(...),maxRetries:2}}` to `send`. The SDK validates the final assistant message and can request bounded corrective turns. Provider errors and missing answers fail explicitly. Corrective inference is billable.
 
 [Application endpoints](../../docs/http-tools.md) · [Browser tools](../../docs/client-browser.md) · [Managed tools](../../docs/environments.md) · [Attachments](../../docs/attachments.md) · [Billing](../../docs/billing.md)

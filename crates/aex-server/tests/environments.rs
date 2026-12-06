@@ -451,8 +451,9 @@ async fn private_tool_journal_commits_before_ack_and_cannot_resurrect_results_af
         handle(
             State(writer),
             headers(),
-            Json(Action::Set {
+            Json(Action::CompareExchange {
                 id: "late".into(),
+                expected: serde_json::Value::Null,
                 value: late,
             }),
         )
@@ -485,6 +486,90 @@ async fn private_tool_journal_commits_before_ack_and_cannot_resurrect_results_af
         .0
         .is_null()
     );
+}
+
+#[tokio::test]
+async fn private_tool_journal_claims_and_conditional_commits_have_one_winner() {
+    use managed::journal::{Action, handle};
+    let (_dir, app, p) = app().await;
+    let input = reserve(&app, &p, "atomic-journal", Some(20000))
+        .await
+        .unwrap();
+    let grant = input.config.bindings.as_ref().unwrap()[0]
+        .parameters
+        .as_ref()
+        .unwrap()["authorization"]
+        .as_str()
+        .unwrap();
+    let first = json!({"id":"job","grant":grant,"verifier":"first","phase":"dispatched"});
+    let second = json!({"id":"job","grant":grant,"verifier":"second","phase":"dispatched"});
+    let exchange = |expected, value| {
+        handle(
+            State(app.clone()),
+            headers(),
+            Json(Action::CompareExchange {
+                id: "job".into(),
+                expected,
+                value,
+            }),
+        )
+    };
+    let (a, b) = tokio::join!(
+        exchange(serde_json::Value::Null, first.clone()),
+        exchange(serde_json::Value::Null, second.clone())
+    );
+    let a = a.unwrap().0.as_bool().unwrap();
+    let b = b.unwrap().0.as_bool().unwrap();
+    assert_ne!(a, b);
+    let claimed = if a { first } else { second };
+    let mut finished = claimed.clone();
+    finished["result"] = json!({"content":[{"type":"text","text":"first result"}]});
+    finished["phase"] = json!("finished");
+    let mut returned = claimed.clone();
+    returned["result"] = json!({"content":[{"type":"text","text":"second result"}]});
+    returned["phase"] = json!("returned");
+    let (a, b) = tokio::join!(
+        exchange(claimed.clone(), finished.clone()),
+        exchange(claimed.clone(), returned.clone())
+    );
+    let a = a.unwrap().0.as_bool().unwrap();
+    let b = b.unwrap().0.as_bool().unwrap();
+    assert_ne!(a, b);
+    let committed = if a { finished } else { returned };
+    assert_eq!(
+        exchange(
+            claimed,
+            json!({"id":"job","grant":grant,"result":{"content":[]}})
+        )
+        .await
+        .unwrap()
+        .0,
+        json!(false)
+    );
+    assert_eq!(
+        handle(
+            State(app.clone()),
+            headers(),
+            Json(Action::Get { id: "job".into() })
+        )
+        .await
+        .unwrap()
+        .0,
+        committed
+    );
+    assert_eq!(
+        exchange(committed.clone(), committed.clone())
+            .await
+            .unwrap()
+            .0,
+        json!(true)
+    );
+    sqlx::query("UPDATE tool_grants SET revoked=TRUE WHERE id=$1")
+        .bind(grant)
+        .execute(&app.store.0)
+        .await
+        .unwrap();
+    assert!(exchange(committed.clone(), committed).await.is_err());
 }
 
 #[tokio::test]

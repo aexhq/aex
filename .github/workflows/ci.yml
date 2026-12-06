@@ -50,11 +50,12 @@ jobs:
             contracts:
               - '{docs/generated/**,tools/check.sh,tools/sdk-contracts.mjs}'
             storage:
-              - '{tools/storage-report.py,tests/*_test.py}'
+              - '{tools/storage-report.py,tests/*_test.py,tests/requirements.txt}'
             journeys:
               - '{examples/**,tests/**,tools/journeys.sh}'
               - '!**/README*.md'
               - '!tests/*_test.py'
+              - '!tests/requirements.txt'
             image:
               - '{Dockerfile,.dockerignore,tools/image-smoke.py}'
   audit:
@@ -94,10 +95,11 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version-file: runtime/go.mod
-      - run: bash tools/check.sh
       - uses: actions/setup-python@v6
         with:
           python-version: '3.9'
+      - run: python3 -m pip install -r tests/requirements.txt
+      - run: bash tools/check.sh
       - run: python3 -m unittest discover -s tests -p '*_test.py'
   journeys:
     needs: changes

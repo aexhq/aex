@@ -24,7 +24,7 @@ Use native Pi, Codex or OpenCode. Tools can run in a connected application, an e
 Use Node.js 24, create an API key in the [dashboard](https://aex.dev/dashboard), and set `AEX_API_KEY` and `OPENAI_API_KEY` on your backend.
 
 ```sh
-npm install @aexhq/sdk@1.1.0
+npm install @aexhq/sdk@1.1.1
 ```
 
 ```js

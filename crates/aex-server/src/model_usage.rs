@@ -16,6 +16,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{Postgres, Row, Transaction};
 
+const MAX_OBSERVATION_AGE_MS: i64 = 5_000;
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -91,7 +93,7 @@ pub(crate) async fn admit_in(tx: &mut Transaction<'_, Postgres>, account: &str) 
         return Ok(false);
     }
     let stale: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE account=$1 AND NOT model_complete AND state='owned' AND runtime='brain' AND model_observed_at<$2)")
-        .bind(account).bind(now_ms()-5_000).fetch_one(&mut **tx).await?;
+        .bind(account).bind(now_ms()-MAX_OBSERVATION_AGE_MS).fetch_one(&mut **tx).await?;
     if stale || pending_in(tx, account).await? >= headroom_in(tx, account).await? {
         return Err(Error::credits(
             "token spending limit reached or usage observation unavailable",
@@ -151,7 +153,7 @@ fn normalize(usage: &ModelUsage) -> Result<(Option<i64>, Option<i64>, bool)> {
 pub async fn record(app: &App, session: &str, after: &str, event: &Event) -> Result<bool> {
     let cursor = event.cursor.as_deref().ok_or_else(Error::internal)?;
     let account = app.store.session_account(session).await?;
-    let mut tx = app.store.0.begin().await?;
+    let mut tx = app.store.maintenance_transaction().await?;
     Store::lock_account(&mut tx, &account).await?;
     let cursor_before: String =
         sqlx::query_scalar("SELECT brain_cursor FROM sessions WHERE id=$1 FOR UPDATE")
@@ -227,7 +229,14 @@ pub async fn record(app: &App, session: &str, after: &str, event: &Event) -> Res
         }
     }
     let closed = event.r#type == "session.status" && event.data["status"] == "closed";
-    sqlx::query("UPDATE sessions SET brain_cursor=$1,model_observed_at=$2,model_complete=model_complete OR $3 WHERE id=$4").bind(cursor).bind(now_ms()).bind(closed).bind(session).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE sessions SET brain_cursor=$1,model_complete=model_complete OR $2 WHERE id=$3",
+    )
+    .bind(cursor)
+    .bind(closed)
+    .bind(session)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -257,12 +266,11 @@ pub async fn reconcile(app: &App, session: &str) -> Result<()> {
             cursor = event.cursor.ok_or_else(Error::internal)?;
         }
     }
-    estimate(app, session).await
+    estimate(app, session, &account).await
 }
-async fn estimate(app: &App, session: &str) -> Result<()> {
-    let mut tx = app.store.0.begin().await?;
-    let account = app.store.session_account(session).await?;
-    Store::lock_account(&mut tx, &account).await?;
+async fn estimate(app: &App, session: &str, account: &str) -> Result<()> {
+    let mut tx = app.store.maintenance_transaction().await?;
+    Store::lock_account(&mut tx, account).await?;
     let calls=sqlx::query("SELECT u.started_ms,u.pricebook,u.evidence FROM brain_model_usage u WHERE u.session=$1 AND NOT u.terminal AND (u.attempt_id<>'' OR NOT EXISTS(SELECT 1 FROM brain_model_usage a WHERE a.session=u.session AND a.request_id=u.request_id AND a.attempt_id<>''))")
         .bind(session).fetch_all(&mut *tx).await?;
     let mut pending = 0i64;
@@ -287,6 +295,7 @@ async fn estimate(app: &App, session: &str) -> Result<()> {
                 .ok_or_else(Error::capacity)?;
         }
     }
+    // Partial or cancelled catch-up must not renew the admission freshness lease.
     sqlx::query("UPDATE sessions SET model_pending=$1,model_observed_at=$2 WHERE id=$3")
         .bind(pending)
         .bind(now_ms())

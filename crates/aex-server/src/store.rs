@@ -29,6 +29,17 @@ impl Store {
         sqlx::migrate!().run(&pool).await?;
         Ok(Self(pool))
     }
+    pub(crate) async fn maintenance_transaction(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.0.begin().await?;
+        // SQLx queues a dropped transaction's rollback behind its current query.
+        // Bound server-side lock waits so cancelled maintenance can return its connection.
+        sqlx::query("SET LOCAL lock_timeout='500ms'")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
     pub(crate) async fn lock_account(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         account: &str,

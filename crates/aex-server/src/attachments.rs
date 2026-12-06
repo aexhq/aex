@@ -17,12 +17,38 @@ use axum::{
 use futures_util::StreamExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 use std::{
-    sync::{Arc, atomic::Ordering},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, RwLock};
+
+#[derive(Default)]
+pub struct Activity {
+    objects: Mutex<HashMap<String, Weak<RwLock<()>>>>,
+    maintenance: tokio::sync::Mutex<Maintenance>,
+}
+
+#[derive(Default)]
+struct Maintenance {
+    meter_after: String,
+    delete_after: Option<(i64, String)>,
+}
+
+impl Activity {
+    fn gate(&self, id: &str) -> Result<Arc<RwLock<()>>> {
+        let mut objects = self.objects.lock().map_err(|_| Error::internal())?;
+        objects.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = objects.get(id).and_then(Weak::upgrade) {
+            return Ok(gate);
+        }
+        let gate = Arc::new(RwLock::new(()));
+        objects.insert(id.into(), Arc::downgrade(&gate));
+        Ok(gate)
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -156,7 +182,6 @@ pub async fn upload(
     bytes: Bytes,
 ) -> Result<Response> {
     let (config, storage) = configured(app)?;
-    let _upload = app.attachment_uploads.read().await;
     if bytes.is_empty() || bytes.len() > config.max_bytes {
         return Err(Error::invalid("attachment exceeds its byte limit"));
     }
@@ -179,6 +204,8 @@ pub async fn upload(
         content_type,
         requested_expiry,
     ))?);
+    let id = identity::random("att");
+    let _upload = app.attachment_activity.gate(&id)?.read_owned().await;
     let mut tx = app.store.0.begin().await?;
     let claim = Store::claim_in(
         &mut tx,
@@ -212,7 +239,6 @@ pub async fn upload(
         ));
     }
     capacity(&mut tx, principal, config, bytes.len()).await?;
-    let id = identity::random("att");
     let token = identity::random("read");
     let object_key = format!("attachments/{id}");
     reserve_storage(
@@ -363,90 +389,175 @@ pub async fn maintain(app: &App) -> Result<Cleanup> {
         return Ok(Cleanup::default());
     }
     let (_, storage) = configured(app)?;
-    let metered = sqlx::query("SELECT f.id,f.account,f.bytes,f.published_at,r.id AS reservation,r.max_units FROM attachments f JOIN credit_reservations r ON r.resource=f.id AND r.meter='attachment_byte_secs' WHERE r.state='open' AND f.published_at IS NOT NULL")
-        .fetch_all(&app.store.0).await?;
+    let Ok(mut state) = app.attachment_activity.maintenance.try_lock() else {
+        return Ok(Cleanup::default());
+    };
+    // Neither metering nor object-store outages may monopolize maintenance.
+    let budget = Duration::from_secs((app.config.limits.usage_max_age_secs / 2).max(1));
+    let started = tokio::time::Instant::now();
+    let deadline = started + budget;
+    let meter_deadline = started + budget / 2;
+    let mut failed = HashSet::new();
+    let mut metered =
+        tokio::time::timeout_at(meter_deadline, metering_rows(app, &state.meter_after))
+            .await
+            .map_err(|_| Error::ambiguous())??;
+    if metered.is_empty() && !state.meter_after.is_empty() {
+        state.meter_after.clear();
+        metered = tokio::time::timeout_at(meter_deadline, metering_rows(app, ""))
+            .await
+            .map_err(|_| Error::ambiguous())??;
+    }
+    let mut caught_up = metered.len() < 100;
     for row in metered {
-        let units = storage_units(&row)?;
-        let reservation: String = row.get("reservation");
-        crate::billing::meter(
-            &app.store,
+        if tokio::time::Instant::now() >= meter_deadline {
+            caught_up = false;
+            break;
+        }
+        let id: &str = row.get("id");
+        state.meter_after = id.into();
+        let result = tokio::time::timeout_at(meter_deadline, async {
+            let units = storage_units(&row)?;
+            let reservation: String = row.get("reservation");
+            let mut tx = app.store.maintenance_transaction().await?;
+            Store::lock_account(&mut tx, row.get("account")).await?;
+            crate::billing::meter_in(
+                &mut tx,
+                &crate::billing::UsageReport {
+                    id: format!("storage:{reservation}:{units}"),
+                    reservation,
+                    units,
+                    terminal: false,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<(), Error>(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::ambiguous()));
+        if let Err(error) = result {
+            tracing::warn!(attachment=id, code=%error.1.code, "attachment metering awaits recovery");
+            failed.insert(id.to_owned());
+        }
+    }
+    if caught_up {
+        state.meter_after.clear();
+    }
+    tokio::time::timeout_at(deadline, async {
+        let mut tx = app.store.maintenance_transaction().await?;
+        sqlx::query("DELETE FROM attachment_downloads WHERE expires<=$1")
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok::<(), Error>(())
+    })
+    .await
+    .map_err(|_| Error::ambiguous())??;
+    let drained = !app.accepting.load(Ordering::SeqCst);
+    let mut rows = tokio::time::timeout_at(
+        deadline,
+        cleanup_rows(app, drained, state.delete_after.as_ref()),
+    )
+    .await
+    .map_err(|_| Error::ambiguous())??;
+    if rows.is_empty() && state.delete_after.is_some() {
+        state.delete_after = None;
+        rows = tokio::time::timeout_at(deadline, cleanup_rows(app, drained, None))
+            .await
+            .map_err(|_| Error::ambiguous())??;
+    }
+    let mut caught_up = rows.len() < 100;
+    let mut result = Cleanup::default();
+    for row in rows {
+        if tokio::time::Instant::now() >= deadline {
+            caught_up = false;
+            break;
+        }
+        let id: &str = row.get("id");
+        state.delete_after = Some((row.get("expires_at"), id.into()));
+        let Ok(_upload) = app.attachment_activity.gate(id)?.try_write_owned() else {
+            continue;
+        };
+        match tokio::time::timeout_at(deadline, cleanup_one(app, &**storage, &row))
+            .await
+            .unwrap_or_else(|_| Err(Error::ambiguous()))
+        {
+            Ok(deleted) => {
+                result.deleted += deleted;
+                failed.remove(id);
+            }
+            Err(error) => {
+                tracing::warn!(attachment=id, code=%error.1.code, "attachment cleanup failed; deletion remains pending");
+                failed.insert(id.to_owned());
+            }
+        }
+    }
+    if caught_up {
+        state.delete_after = None;
+    }
+    result.failed = failed.len() as u64;
+    Ok(result)
+}
+
+async fn metering_rows(app: &App, after: &str) -> Result<Vec<PgRow>> {
+    Ok(sqlx::query("SELECT f.id,r.account,f.bytes,f.published_at,r.id AS reservation,r.max_units FROM attachments f JOIN credit_reservations r ON r.resource=f.id AND r.meter='attachment_byte_secs' WHERE f.id>$1 AND r.state='open' AND f.published_at IS NOT NULL ORDER BY f.id LIMIT 100")
+        .bind(after).fetch_all(&app.store.0).await?)
+}
+
+async fn cleanup_rows(
+    app: &App,
+    drained: bool,
+    after: Option<&(i64, String)>,
+) -> Result<Vec<PgRow>> {
+    Ok(sqlx::query("SELECT f.id,f.account,f.object_key,f.bytes,f.published_at,f.expires_at FROM attachments f JOIN sessions s ON s.id=f.session WHERE (f.state='deleting' OR f.expires_at<=$1 OR s.state!='owned' OR (f.state='pending' AND ($2 OR EXISTS(SELECT 1 FROM attachment_upload_grants g WHERE g.attachment=f.id AND g.expires_at<=$1)))) AND ($3::bigint IS NULL OR (f.expires_at,f.id)>($3,$4)) ORDER BY f.expires_at,f.id LIMIT 100")
+        .bind(now()).bind(drained).bind(after.map(|value| value.0))
+        .bind(after.map(|value| &value.1)).fetch_all(&app.store.0).await?)
+}
+
+async fn cleanup_one(app: &App, storage: &dyn storage::Storage, row: &PgRow) -> Result<u64> {
+    let id: &str = row.get("id");
+    let mut tx = app.store.maintenance_transaction().await?;
+    sqlx::query("UPDATE attachments SET state='deleting' WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    storage.delete(row.get("object_key")).await?;
+    let mut tx = app.store.maintenance_transaction().await?;
+    Store::lock_account(&mut tx, row.get("account")).await?;
+    let reservations = sqlx::query("SELECT * FROM credit_reservations WHERE resource=$1 AND state='open' AND meter IN ('attachment_byte_secs','egress_bytes')")
+        .bind(id).fetch_all(&mut *tx).await?;
+    for reservation in reservations {
+        let units = if reservation.get::<String, _>("meter") == "egress_bytes" {
+            reservation.get("units")
+        } else {
+            elapsed_units(
+                row.get("published_at"),
+                row.get("bytes"),
+                reservation.get("max_units"),
+            )?
+        };
+        let reservation: String = reservation.get("id");
+        crate::billing::meter_in(
+            &mut tx,
             &crate::billing::UsageReport {
-                id: format!("storage:{reservation}:{units}"),
+                id: format!("storage-closed:{reservation}"),
                 reservation,
                 units,
-                terminal: false,
+                terminal: true,
             },
         )
         .await?;
     }
-    sqlx::query("DELETE FROM attachment_downloads WHERE expires<=$1")
-        .bind(now())
-        .execute(&app.store.0)
-        .await?;
-    let Ok(_uploads) = app.attachment_uploads.try_write() else {
-        return Ok(Cleanup::default());
-    };
-    let drained = !app.accepting.load(Ordering::SeqCst);
-    let rows = sqlx::query("SELECT f.id,f.account,f.object_key,f.bytes,f.published_at FROM attachments f JOIN sessions s ON s.id=f.session WHERE f.state='deleting' OR f.expires_at<=$1 OR s.state!='owned' OR (f.state='pending' AND ($2 OR EXISTS(SELECT 1 FROM attachment_upload_grants g WHERE g.attachment=f.id AND g.expires_at<=$1))) ORDER BY f.expires_at,f.id LIMIT 100")
-        .bind(now()).bind(drained).fetch_all(&app.store.0).await?;
-    let mut result = Cleanup::default();
-    // Storage outages must not hold up the local-disk meter until its usage report is stale.
-    let deadline = tokio::time::Instant::now()
-        + Duration::from_secs((app.config.limits.usage_max_age_secs / 2).max(1));
-    for row in rows {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        let id: &str = row.get("id");
-        sqlx::query("UPDATE attachments SET state='deleting' WHERE id=$1")
-            .bind(id)
-            .execute(&app.store.0)
-            .await?;
-        if !matches!(
-            tokio::time::timeout_at(deadline, storage.delete(row.get("object_key"))).await,
-            Ok(Ok(()))
-        ) {
-            tracing::warn!(
-                attachment = id,
-                "attachment cleanup failed; deletion remains pending"
-            );
-            result.failed += 1;
-            break;
-        }
-        let mut tx = app.store.0.begin().await?;
-        Store::lock_account(&mut tx, row.get("account")).await?;
-        let reservations = sqlx::query("SELECT * FROM credit_reservations WHERE resource=$1 AND state='open' AND meter IN ('attachment_byte_secs','egress_bytes')")
-            .bind(id).fetch_all(&mut *tx).await?;
-        for reservation in reservations {
-            let units = if reservation.get::<String, _>("meter") == "egress_bytes" {
-                reservation.get("units")
-            } else {
-                elapsed_units(
-                    row.get("published_at"),
-                    row.get("bytes"),
-                    reservation.get("max_units"),
-                )?
-            };
-            let reservation: String = reservation.get("id");
-            crate::billing::meter_in(
-                &mut tx,
-                &crate::billing::UsageReport {
-                    id: format!("storage-closed:{reservation}"),
-                    reservation,
-                    units,
-                    terminal: true,
-                },
-            )
-            .await?;
-        }
-        sqlx::query("DELETE FROM attachments WHERE id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        result.deleted += 1;
-    }
-    Ok(result)
+    let deleted = sqlx::query("DELETE FROM attachments WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 async fn reserve_storage(

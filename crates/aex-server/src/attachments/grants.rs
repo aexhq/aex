@@ -153,7 +153,7 @@ pub async fn receive(
     bytes: Bytes,
 ) -> Result<Response> {
     let (config, storage) = configured(app)?;
-    let _upload = app.attachment_uploads.read().await;
+    let _upload = app.attachment_activity.gate(id)?.read_owned().await;
     let mut tx = app.store.0.begin().await?;
     Store::lock_account(&mut tx, &principal.account).await?;
     let row = sqlx::query("SELECT f.*,g.digest,g.expires_at AS grant_expiry FROM attachments f JOIN attachment_upload_grants g ON g.attachment=f.id WHERE f.id=$1 AND f.account=$2 FOR UPDATE OF f,g")

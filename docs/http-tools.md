@@ -21,10 +21,10 @@ const tools = [Application({
 
 Use a distinct random printable credential of at least 32 characters. Keep it on trusted backends. The endpoint must use HTTPS on port 443 without user information, query or fragment. Aex rejects private/reserved DNS destinations and redirects. Requests, responses, time and output are bounded.
 
-A handler can return its result, report progress with `await context.progress(value)`, or call `await context.finish(value)` before its caller exits. A finish is acknowledged only after durable storage. Repeating the same finish is safe; changing an acknowledged result fails. The SDK validates tool input and declared output schemas.
+A handler can return its result, report progress with `await context.progress(value)`, or call `await context.finish(value)` before its caller exits. A finish is acknowledged only after durable storage. The first committed result wins, including when callbacks and a returned result overlap. Repeating the same finish is safe; changing an acknowledged result fails. The SDK validates tool input and declared output schemas.
 
 Completion URLs are scoped opaque capabilities for the configured gateway origin. Use `gatewayOrigin` explicitly for a self-hosted gateway. They do not carry an account key. Do not forward them to unrelated services.
 
-Aex records dispatch before contacting your service and never redispatches an uncertain call automatically. Inspect application state and committed history before deciding what to do. Session deletion invalidates completion authority and removes cached tool results after active work is cancelled.
+Aex atomically claims each invocation before contacting your service. Overlapping requests for the same invocation cannot dispatch it again, and an uncertain call is never redispatched automatically. Inspect application state and committed history before deciding what to do. Session deletion invalidates completion authority and removes cached tool results after active work is cancelled. A failed cleanup stays pending without blocking independent grants or providers.
 
 Ordinary `Tool({run})` callbacks return JSON directly and use their invocation signal and progress callback; durable `context.finish` belongs to Application handlers.
