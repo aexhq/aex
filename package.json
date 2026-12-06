@@ -19,11 +19,11 @@
     "pg": "8.16.3",
     "playwright": "1.63.0",
     "typescript": "5.9.3",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "workspaces": [
-    "packages/sdk",
-    "packages/cli"
+    "clients/sdk",
+    "clients/cli"
   ],
   "dependencies": {
     "modal": "0.10.1"

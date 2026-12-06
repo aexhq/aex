@@ -24,7 +24,7 @@ Use native Pi, Codex or OpenCode. Tools can run in a connected application, an e
 Use Node.js 24, create an API key in the [dashboard](https://aex.dev/dashboard), and set `AEX_API_KEY` and `OPENAI_API_KEY` on your backend.
 
 ```sh
-npm install @aexhq/sdk@1.1.0
+npm install @aexhq/sdk@1.1.1
 ```
 
 ```js
@@ -52,7 +52,7 @@ try {
 
 The lookup runs in your application; the harness runs on Aex. Closing the client disconnects callbacks and keeps the session. Save its ID to continue later, explicitly rebind tools after reconnecting, or delete it to remove retained content after cleanup.
 
-[Quickstart](docs/quickstart.md) · [SDK](packages/sdk/README.md) · [CLI](packages/cli/README.md) · [API](docs/api.md)
+[Quickstart](docs/quickstart.md) · [SDK](clients/sdk/README.md) · [CLI](clients/cli/README.md) · [API](docs/api.md)
 
 ## Build your application
 
