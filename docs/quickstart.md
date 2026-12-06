@@ -12,7 +12,7 @@ Accept the prices offered to your account and fund any required prepaid resource
 mkdir aex-example
 cd aex-example
 npm init -y
-npm install @aexhq/sdk@1.1.0
+npm install @aexhq/sdk@1.1.1
 ```
 
 ## Create and send
