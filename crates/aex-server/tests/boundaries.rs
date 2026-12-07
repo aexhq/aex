@@ -71,6 +71,82 @@ fn summary(id: &str) -> aex_server::brain_contract::Session {
 }
 
 #[tokio::test]
+async fn stalled_webhook_bodies_time_out_and_release_request_capacity() {
+    use std::{sync::Arc, task::Poll, time::Duration};
+    use tokio::sync::{Notify, Semaphore};
+
+    let (_dir, mut app, _, _) = app().await;
+    app.requests = Arc::new(Semaphore::new(1));
+    let router = aex_server::http::router(app.clone());
+    let polled = Arc::new(Notify::new());
+    let notify = polled.clone();
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+        notify.notify_one();
+        Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+    }));
+    let mut response = Box::pin(
+        router.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/webhooks/stripe")
+                .header("content-length", "1")
+                .body(body)
+                .unwrap(),
+        ),
+    );
+    tokio::select! {
+        _ = polled.notified() => {}
+        result = &mut response => panic!("webhook ended before reading its body: {result:?}"),
+    }
+    assert_eq!(app.requests.available_permits(), 0);
+    let saturated = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health/live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response = tokio::time::timeout(Duration::from_secs(35), response)
+        .await
+        .expect("stalled webhook retained admission beyond the body deadline")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(app.requests.available_permits(), 1);
+    let recovered = router
+        .oneshot(
+            Request::builder()
+                .uri("/health/live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn oversized_webhook_bodies_still_reject_and_release_request_capacity() {
+    let (_dir, app, _, _) = app().await;
+    let available = app.requests.available_permits();
+    let response = aex_server::http::router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/webhooks/stripe")
+                .body(Body::from(vec![b'x'; (1 << 20) + 1]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.requests.available_permits(), available);
+}
+
+#[tokio::test]
 async fn rejected_turn_keys_retry_after_restart_but_unknown_dispatches_do_not() {
     use axum::{
         Json, Router,
