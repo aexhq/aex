@@ -23,6 +23,8 @@ Use a distinct random printable credential of at least 32 characters. Keep it on
 
 A handler can return its result, report progress with `await context.progress(value)`, or call `await context.finish(value)` before its caller exits. A finish is acknowledged only after durable storage. The first committed result wins, including when callbacks and a returned result overlap. Repeating the same finish is safe; changing an acknowledged result fails. The SDK validates tool input and declared output schemas.
 
+Request cancellation stops pending body reads and prevents tool dispatch when cancellation is observed before execution. Once a tool starts, it must cooperate with `context.signal`; cancellation cannot undo an external effect. Cancelled or failed handlers retain an explicit unknown outcome rather than replaying the invocation.
+
 Completion URLs are scoped opaque capabilities for the configured gateway origin. Use `gatewayOrigin` explicitly for a self-hosted gateway. They do not carry an account key. Do not forward them to unrelated services.
 
 Aex atomically claims each invocation before contacting your service. Overlapping requests for the same invocation cannot dispatch it again, and an uncertain call is never redispatched automatically. Inspect application state and committed history before deciding what to do. Session deletion invalidates completion authority and removes cached tool results after active work is cancelled. A failed cleanup stays pending without blocking independent grants or providers.
