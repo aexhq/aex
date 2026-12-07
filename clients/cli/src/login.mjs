@@ -35,7 +35,10 @@ export async function login({ apiUrl, siteUrl, onReady, signal = AbortSignal.tim
         }
         exchanging = true;
         try {
-          const session = await Aex.exchangeLogin({ code: callback.searchParams.get("code"), code_verifier: verifier, redirect_uri: redirect }, { baseUrl: apiUrl, timeoutMs: 15_000 });
+          const session = await Aex.exchangeLogin({ code: callback.searchParams.get("code"), code_verifier: verifier, redirect_uri: redirect }, {
+            baseUrl: apiUrl, timeoutMs: 15_000,
+            fetch: (input, init = {}) => fetch(input, { ...init, signal: AbortSignal.any([signal, ...(init.signal ? [init.signal] : [])]) }),
+          });
           response.end("Signed in to Aex. You can close this tab and return to your terminal.");
           resolve(session);
         } catch (error) { response.writeHead(400).end("Login failed. Return to your terminal and try again."); reject(error); }
