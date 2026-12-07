@@ -215,6 +215,64 @@ test("a full history page without cursor progress fails instead of looping", asy
   await assert.rejects(session.outcome("input", { after: "stalled" }), /history did not advance/);
 });
 
+test("outcome rejects stalled short pages without replaying and permits later recovery", async t => {
+  for (const stallFirst of [true, false]) {
+    await t.test(stallFirst ? "first page" : "later page", async () => {
+      const cursors = [];
+      let recovered = false;
+      const answer = { id: "answer", cursor: "first", input_id: "input",
+        type: "assistant.message", time: "2026-10-20T00:00:00Z", data: { text: "answer" } };
+      const done = { id: "done", cursor: "done", input_id: "input",
+        type: "session.status", time: "2026-10-20T00:00:00Z", data: { status: "idle" } };
+      const client = new Brain("http://127.0.0.1", "fixture", async (url, init) => {
+        assert.equal(init.method ?? "GET", "GET", "outcome recovery must remain passive");
+        const request = new URL(url);
+        if (request.pathname === "/sessions/session/events") {
+          assert.equal(request.searchParams.get("limit"), "1000");
+          const after = request.searchParams.get("after") ?? "";
+          cursors.push(after);
+          // Bound the old loop independently of the progress assertion.
+          if (recovered || cursors.length === 3) {
+            return Response.json({ events: [answer, done], next_cursor: "done" });
+          }
+          return Response.json({ events: [answer], next_cursor: stallFirst ? after : "first" });
+        }
+        assert.equal(request.pathname, "/sessions/session");
+        return Response.json({ id: "session", status: recovered ? "idle" : "running" });
+      });
+      try {
+        const session = new AexSessionHandle(client, { id: "session", status: "running" });
+        await assert.rejects(session.outcome("input"), /session history did not advance/);
+        assert.deepEqual(cursors, stallFirst ? [""] : ["", "first"]);
+        recovered = true;
+        const result = await session.outcome("input");
+        assert.equal(result.output, "answer");
+        assert.deepEqual(result.events, [answer, done]);
+        assert.equal(cursors.length, stallFirst ? 2 : 3);
+      } finally { await client.dispose(); }
+    });
+  }
+});
+
+test("outcome permits empty-page waits and retained terminal evidence without cursor progress", async () => {
+  let histories = 0, summaries = 0;
+  const session = new AexSessionHandle({
+    async history(id, after) {
+      assert.equal(after, "accepted");
+      histories++;
+      return { events: histories === 1 ? [] : [
+        { input_id: "input", type: "assistant.message", data: { text: "retained answer" } },
+        { input_id: "input", type: "session.status", data: { status: "idle" } },
+      ], next_cursor: "accepted" };
+    },
+    async get() { return { id: "session", status: ++summaries === 1 ? "running" : "idle" }; },
+    async send() { assert.fail("outcome recovery must not submit an action"); },
+  }, { id: "session", status: "running" });
+  assert.equal((await session.outcome("input", { after: "accepted" })).output, "retained answer");
+  assert.equal(histories, 2);
+  assert.equal(summaries, 2);
+});
+
 test("transcript drains short pages in order and stops at an empty page", async t => {
   for (const empty of [false, true]) {
     await t.test(empty ? "empty history" : "multiple pages", async () => {

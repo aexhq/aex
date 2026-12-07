@@ -60,10 +60,8 @@ export class AexSessionHandle {
           return { input_id: input, session: this.state, events, output: typeof message?.text === "string" ? message.text : undefined };
         }
       }
-      if (page.events.length === 1000) {
-        if (cursor === previous) throw new Error("session history did not advance");
-        continue;
-      }
+      if (page.events.length > 0 && cursor === previous) throw new Error("session history did not advance");
+      if (page.events.length === 1000) continue;
       if (finalCatchUp) throw new Error("turn outcome unavailable after interruption or recovery");
       const current = await this.client.get(this.id, signal);
       this.state = current;
