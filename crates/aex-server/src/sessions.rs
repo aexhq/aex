@@ -116,17 +116,16 @@ pub async fn list(app: &App, p: &Principal, query: Option<&str>) -> Result<Respo
     let after = parameters.get("after").map(String::as_str).unwrap_or("");
     let limit = parameters
         .get("limit")
-        .map(|value| value.parse::<usize>())
+        .map(|value| value.parse::<u32>())
         .transpose()
         .map_err(|_| Error::invalid("invalid list limit"))?
         .unwrap_or(100);
     if !(1..=1000).contains(&limit) {
         return Err(Error::invalid("invalid list limit"));
     }
-    let mut ids = app.store.session_ids(&p.account).await?;
-    ids.sort();
+    let ids = app.store.session_ids(&p.account, after, limit).await?;
     let mut sessions = Vec::new();
-    for id in ids.into_iter().filter(|id| id.as_str() > after).take(limit) {
+    for id in ids {
         sessions.push(app.brain.summary(&p.account, &id).await?);
     }
     Ok(Json(SessionList { sessions }).into_response())
