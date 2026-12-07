@@ -214,3 +214,62 @@ test("a full history page without cursor progress fails instead of looping", asy
   }, { id: "session", status: "running" });
   await assert.rejects(session.outcome("input", { after: "stalled" }), /history did not advance/);
 });
+
+test("transcript drains short pages in order and stops at an empty page", async t => {
+  for (const empty of [false, true]) {
+    await t.test(empty ? "empty history" : "multiple pages", async () => {
+      const cursors = [];
+      const records = ["first", "second"].map(id => ({
+        id, cursor: id, type: "assistant.message", time: "2026-10-20T00:00:00Z", data: { text: id },
+      }));
+      const client = new Brain("http://127.0.0.1", "fixture", async (url, init) => {
+        assert.equal(init.method ?? "GET", "GET", "transcript must remain a passive read");
+        const request = new URL(url), after = request.searchParams.get("after") ?? "";
+        assert.equal(request.pathname, "/sessions/session/events");
+        assert.equal(request.searchParams.get("limit"), "1000");
+        cursors.push(after);
+        const index = after ? records.findIndex(event => event.cursor === after) + 1 : 0;
+        const events = empty ? [] : records.slice(index, index + 1);
+        return Response.json({ events, next_cursor: events.at(-1)?.cursor ?? after });
+      });
+      try {
+        const session = new AexSessionHandle(client, { id: "session", status: "idle" });
+        assert.deepEqual(await session.transcript(), empty ? [] : records);
+        assert.deepEqual(cursors, empty ? [""] : ["", "first", "second"]);
+      } finally { await client.dispose(); }
+    });
+  }
+});
+
+test("transcript rejects a non-advancing page without retrying or poisoning later reads", async t => {
+  for (const stallFirst of [true, false]) {
+    await t.test(stallFirst ? "first page" : "later page", async () => {
+      const cursors = [];
+      let stalled = true;
+      const record = {
+        id: "first", cursor: "first", type: "assistant.message",
+        time: "2026-10-20T00:00:00Z", data: { text: "retained answer" },
+      };
+      const client = new Brain("http://127.0.0.1", "fixture", async (url, init) => {
+        assert.equal(init.method ?? "GET", "GET", "pagination failure must not submit an action");
+        const after = new URL(url).searchParams.get("after") ?? "";
+        cursors.push(after);
+        if (stalled) {
+          // Stop the unchanged implementation deterministically instead of hanging the test.
+          if (cursors.length === 3) return Response.json({ events: [], next_cursor: after });
+          return Response.json({ events: [record], next_cursor: stallFirst || after ? after : "first" });
+        }
+        return Response.json({ events: after ? [] : [record], next_cursor: after || "first" });
+      });
+      try {
+        const session = new AexSessionHandle(client, { id: "session", status: "idle" });
+        await assert.rejects(session.transcript(), /history did not advance/);
+        assert.deepEqual(cursors, stallFirst ? [""] : ["", "first"]);
+        stalled = false;
+        cursors.length = 0;
+        assert.deepEqual(await session.transcript(), [record]);
+        assert.deepEqual(cursors, ["", "first"]);
+      } finally { await client.dispose(); }
+    });
+  }
+});
