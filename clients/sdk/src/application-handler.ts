@@ -21,8 +21,17 @@ export function createApplicationHandler({ tools, credential, gatewayOrigin = "h
     try {
       const reader = request.body?.getReader(); if (!reader) throw new Error("body required");
       const chunks: Uint8Array[] = []; let bytes = 0;
-      try { for (;;) { const chunk = await reader.read(); if (chunk.done) break; bytes += chunk.value.byteLength; if (bytes > 131072) throw new Error("body exceeds limit"); chunks.push(chunk.value); } }
-      finally { await reader.cancel(); }
+      const abort = () => { void reader.cancel(request.signal.reason).catch(() => {}); };
+      try {
+        request.signal.throwIfAborted();
+        request.signal.addEventListener("abort", abort, { once: true });
+        for (;;) { const chunk = await reader.read(); request.signal.throwIfAborted(); if (chunk.done) break; bytes += chunk.value.byteLength; if (bytes > 131072) throw new Error("body exceeds limit"); chunks.push(chunk.value); }
+      } finally {
+        request.signal.removeEventListener("abort", abort);
+        // Caller-owned stream cleanup must not keep a rejected handler pending.
+        void reader.cancel(request.signal.reason).catch(() => {});
+        reader.releaseLock();
+      }
       const body = new Uint8Array(bytes); let offset = 0; for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
       const input = JSON.parse(new TextDecoder().decode(body));
       const selected = compiled.get(input.tool?.name); if (!selected || !Number.isSafeInteger(input.deadline_at_ms) || input.deadline_at_ms <= Date.now() || input.deadline_at_ms > Date.now() + 300000) throw new Error("invalid invocation");
@@ -36,7 +45,10 @@ export function createApplicationHandler({ tools, credential, gatewayOrigin = "h
       const wrap = async (value: unknown) => { const output = selected.output ? await selected.output.parseAsync(value) : z.json().parse(value); return { content: [{ type: "text", text: JSON.stringify(output) }], structured_content: output }; };
       let finished: unknown;
       const scope: ToolScope = { tenant_id: input.tenant_id, session_id: input.session_id, call_id: input.call_id };
-      const output = await selected.tool.run(await selected.input.parseAsync(input.arguments), {
+      signal.throwIfAborted();
+      const arguments_ = await selected.input.parseAsync(input.arguments);
+      signal.throwIfAborted();
+      const output = await selected.tool.run(arguments_, {
         signal, scope, progress: value => complete({ type: "progress", value }),
         finish: async value => { signal.throwIfAborted(); const result = await wrap(value); await complete({ type: "finish", result }); finished = result; },
       });
