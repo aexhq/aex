@@ -82,11 +82,16 @@ impl Store {
             _ => Err(Error::missing()),
         }
     }
-    pub async fn session_ids(&self, account: &str) -> Result<Vec<String>> {
+    pub async fn session_ids(&self, account: &str, after: &str, limit: u32) -> Result<Vec<String>> {
+        // IDs cannot contain NUL, so their bytewise comparison is unchanged by
+        // truncating a cursor at its first NUL.
+        let after = after.split_once('\0').map_or(after, |(prefix, _)| prefix);
         Ok(sqlx::query_scalar(
-            "SELECT id FROM sessions WHERE account=$1 AND state='owned' AND runtime='brain' ORDER BY created,id",
+            r#"SELECT id FROM sessions WHERE account=$1 AND state='owned' AND runtime='brain' AND id COLLATE "C" > $2 ORDER BY id COLLATE "C" LIMIT $3"#,
         )
         .bind(account)
+        .bind(after)
+        .bind(i64::from(limit))
         .fetch_all(&self.0)
         .await?)
     }
