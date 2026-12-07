@@ -103,6 +103,44 @@ test("browser login validates state and exchanges PKCE over the public API", asy
   } finally { await api.close(); }
 });
 
+test("cancelling browser login cancels an outstanding token exchange", { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers(), disconnected = Promise.withResolvers();
+  const controller = new AbortController();
+  let requests = 0, browser, timer;
+  const api = createServer({ maxHeaderSize: 8192, headersTimeout: 1000, requestTimeout: 2000 }, (request, response) => {
+    requests++;
+    request.resume();
+    response.once("close", () => disconnected.resolve());
+    started.resolve();
+  });
+  await new Promise(resolve => api.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    clearTimeout(timer);
+    controller.abort();
+    api.closeAllConnections();
+    await new Promise(resolve => api.close(resolve));
+    await browser;
+  });
+  const pending = login({
+    apiUrl: `http://127.0.0.1:${api.address().port}`, siteUrl: "https://aex.dev", signal: controller.signal,
+    onReady(value) {
+      const url = new URL(value), callback = new URL(url.searchParams.get("redirect_uri"));
+      callback.search = new URLSearchParams({ state: url.searchParams.get("state"), code: "fixture-code" });
+      browser = fetch(callback, { signal: AbortSignal.timeout(3000) }).then(response => response.text()).catch(() => {});
+    },
+  });
+  const rejected = assert.rejects(pending, /Login cancelled or timed out/);
+  await started.promise;
+  controller.abort();
+  await rejected;
+  assert.equal(requests, 1);
+  const stopped = await Promise.race([
+    disconnected.promise.then(() => true),
+    new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+  ]);
+  assert.equal(stopped, true, "login returned but its token exchange was still pending");
+});
+
 test("stored credentials round trip privately and cannot be sent to another origin", async () => {
   const dir = await mkdtemp(join(tmpdir(), "aex-cli-")); process.env.AEX_CONFIG_DIR = dir;
   try {
