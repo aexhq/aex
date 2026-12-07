@@ -246,9 +246,11 @@ async fn dispatch(app: App, request: Request) -> Result<Response> {
         if parts.uri.query().is_some() {
             return Err(Error::invalid("unsupported query"));
         }
-        let bytes = to_bytes(body, 1 << 20)
-            .await
-            .map_err(|_| Error::capacity())?;
+        let bytes =
+            tokio::time::timeout(std::time::Duration::from_secs(30), to_bytes(body, 1 << 20))
+                .await
+                .map_err(|_| Error::invalid("request body timed out"))?
+                .map_err(|_| Error::capacity())?;
         return crate::payments::webhook(&app, &parts.headers, bytes).await;
     }
     if let Route::ToolCompletion(token) = route {
