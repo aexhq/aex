@@ -87,8 +87,9 @@ export class AexSessionHandle {
     let cursor = "";
     for (;;) {
       const page = await this.history(cursor, 1000);
-      events.push(...page.events);
       if (!page.events.length) return events;
+      if (page.next_cursor === cursor) throw new Error("session history did not advance");
+      events.push(...page.events);
       cursor = page.next_cursor;
     }
   }
