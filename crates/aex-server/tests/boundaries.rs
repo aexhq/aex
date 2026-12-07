@@ -388,6 +388,72 @@ async fn deleting_retains_ownership_and_denies_new_work_until_confirmed() {
 }
 
 #[tokio::test]
+async fn overlapping_deletion_cannot_reopen_a_committed_tombstone() {
+    async fn waiting_on(pool: &sqlx::PgPool, blocker: i32) -> i32 {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(pid) = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deletion did not reach the controlled database lock")
+    }
+
+    let (_dir, app, p, _) = app().await;
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    sqlx::query("INSERT INTO sessions(id,account,state,created) VALUES($1,$2,'deleting',$3)")
+        .bind(id)
+        .bind(&p.account)
+        .bind(aex_server::store::now())
+        .execute(&app.store.0)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO executors(id,account,issuing_key,verifier,session,created) VALUES('held-executor',$1,$2,'fixture',$3,$4)")
+        .bind(&p.account)
+        .bind(&p.key)
+        .bind(id)
+        .bind(aex_server::store::now())
+        .execute(&app.store.0)
+        .await
+        .unwrap();
+    let mut blocker = app.store.0.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM executors WHERE id='held-executor' FOR UPDATE")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    // Hold finalization after its terminal write but before its transaction commits.
+    let store = app.store.clone();
+    let finishing = tokio::spawn(async move { store.finish_delete(id).await });
+    let finishing_pid = waiting_on(&app.store.0, blocker_pid).await;
+    let store = app.store.clone();
+    let deleting = tokio::spawn(async move { store.mark_deleting(id).await });
+    waiting_on(&app.store.0, finishing_pid).await;
+    blocker.commit().await.unwrap();
+
+    finishing.await.unwrap().unwrap();
+    assert!(
+        !deleting.await.unwrap().unwrap(),
+        "overlapping deletion reopened an already committed tombstone"
+    );
+    assert_eq!(app.store.session_state(id).await.unwrap(), "deleted");
+}
+
+#[tokio::test]
 async fn stale_meter_and_disk_pressure_fail_admission_without_resetting_reservations() {
     let (_dir, app, p, _) = app().await;
     assert!(aex_server::admission::disk(&app).await.is_ok());

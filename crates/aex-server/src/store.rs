@@ -270,18 +270,13 @@ impl Store {
             .await?)
     }
     pub async fn mark_deleting(&self, id: &str) -> Result<bool> {
-        let state: String = sqlx::query_scalar("SELECT state FROM sessions WHERE id=$1")
-            .bind(id)
-            .fetch_one(&self.0)
-            .await?;
-        if state == "deleted" {
-            return Ok(false);
-        }
-        sqlx::query("UPDATE sessions SET state='deleting' WHERE id=$1")
-            .bind(id)
-            .execute(&self.0)
-            .await?;
-        Ok(true)
+        // Evaluate terminal state after any concurrent finalization releases the row.
+        Ok(sqlx::query_scalar(
+            "UPDATE sessions SET state=CASE WHEN state='deleted' THEN state ELSE 'deleting' END WHERE id=$1 RETURNING state!='deleted'",
+        )
+        .bind(id)
+        .fetch_one(&self.0)
+        .await?)
     }
     pub async fn finish_delete(&self, id: &str) -> Result<()> {
         let mut tx = self.0.begin().await?;
