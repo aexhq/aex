@@ -674,6 +674,328 @@ async fn workload_keys_read_billing_but_cannot_accept_prices_or_create_payments(
     );
 }
 
+#[derive(Clone, Copy)]
+enum TurnHistoryMode {
+    Repeated,
+    Empty,
+    Terminal,
+}
+
+async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: &'static str) {
+    use aex_server::{
+        brain_contract::{Event, EventList},
+        turns,
+    };
+    use axum::{
+        Json, Router,
+        body::{Bytes, to_bytes},
+        extract::{Path, Query},
+        http::{HeaderMap, StatusCode},
+        routing::get,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    struct History {
+        mode: TurnHistoryMode,
+        accepted: BTreeMap<String, Event>,
+        reads: Vec<(String, String)>,
+        dispatches: usize,
+    }
+
+    let (_dir, mut app, account) = app().await;
+    let history = Arc::new(tokio::sync::Mutex::new(History {
+        mode,
+        accepted: BTreeMap::new(),
+        reads: Vec::new(),
+        dispatches: 0,
+    }));
+    let upstream = Router::new()
+        .route(
+            "/sessions/{session}",
+            get({
+                let history = history.clone();
+                move |Path(session): Path<String>| {
+                    let history = history.clone();
+                    async move {
+                        let running = history.lock().await.accepted.contains_key(&session);
+                        Json(json!({
+                            "id":session,"harness":"pi",
+                            "config":{"model":"openai/gpt-4.1-mini","tools":[]},"descriptors":[],
+                            "created_at":"2026-10-20T00:00:00Z","updated_at":"2026-10-20T00:00:00Z",
+                            "status":if running {"running"} else {"idle"}
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/sessions/{session}/events",
+            get({
+                let history = history.clone();
+                move |Path(session): Path<String>, Query(query): Query<BTreeMap<String, String>>| {
+                    let history = history.clone();
+                    async move {
+                        let after = query.get("after").cloned().unwrap_or_default();
+                        let mut history = history.lock().await;
+                        history.reads.push((session.clone(), after.clone()));
+                        let calls = history
+                            .reads
+                            .iter()
+                            .filter(|(id, _)| id == &session)
+                            .count();
+                        let mode = if session == "healthy" {
+                            TurnHistoryMode::Terminal
+                        } else {
+                            history.mode
+                        };
+                        // End the old loop deterministically; rejection must precede this fallback.
+                        if matches!(mode, TurnHistoryMode::Empty)
+                            || (matches!(mode, TurnHistoryMode::Repeated) && calls > 2)
+                        {
+                            return Json(EventList {
+                                events: Vec::new(),
+                                next_cursor: after,
+                            });
+                        }
+                        let accepted = history.accepted.get(&session).unwrap().clone();
+                        let status =
+                            |id: &str, cursor: &str, input: &str, status: &str, time: &str| Event {
+                                id: id.into(),
+                                cursor: Some(cursor.into()),
+                                input_id: Some(input.into()),
+                                r#type: "session.status".into(),
+                                time: time.into(),
+                                data: json!({"status":status}),
+                            };
+                        Json(EventList {
+                            events: vec![
+                                accepted.clone(),
+                                status(
+                                    "running",
+                                    "opaque/running",
+                                    &accepted.id,
+                                    "running",
+                                    "2026-10-20T00:00:01.000Z",
+                                ),
+                                status(
+                                    "terminal",
+                                    last_cursor,
+                                    if matches!(mode, TurnHistoryMode::Terminal) {
+                                        &accepted.id
+                                    } else {
+                                        "another-input"
+                                    },
+                                    "idle",
+                                    "2026-10-20T00:00:01.009Z",
+                                ),
+                            ],
+                            next_cursor: last_cursor.into(),
+                        })
+                    }
+                }
+            })
+            .post({
+                let history = history.clone();
+                move |Path(session): Path<String>, Json(input): Json<serde_json::Value>| {
+                    let history = history.clone();
+                    async move {
+                        let accepted = Event {
+                            id: format!("input-{session}"),
+                            cursor: Some("opaque/input".into()),
+                            time: "2026-10-20T00:00:00Z".into(),
+                            r#type: "user.message".into(),
+                            data: input,
+                            input_id: None,
+                        };
+                        let mut history = history.lock().await;
+                        history.dispatches += 1;
+                        history.accepted.insert(session, accepted.clone());
+                        (StatusCode::ACCEPTED, Json(accepted))
+                    }
+                }
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Arc::make_mut(&mut app.config);
+    config.brain_url = format!("http://{}", socket.local_addr().unwrap());
+    config.limits.minimum_free_disk_bytes = 1;
+    app.brain = aex_server::brain::Brain::new(config, "b".repeat(32)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
+    app.store
+        .report_usage(now(), Default::default())
+        .await
+        .unwrap();
+    billing::adjust(&app.store, &account, "grant", 100_000, "test credit")
+        .await
+        .unwrap();
+    let (_, key) = app
+        .store
+        .issue_key(&account, &app.config.limits)
+        .await
+        .unwrap();
+    let principal = app.store.principal(&key).await.unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("prefer", "respond-async".parse().unwrap());
+    headers.insert("x-aex-max-cost-micro-usd", "40000".parse().unwrap());
+    let submit = |session| {
+        turns::send(
+            &app,
+            &principal,
+            session,
+            &headers,
+            Bytes::from_static(br#"{"type":"user.message","text":"read","key":"once"}"#),
+        )
+    };
+    for session in ["session", "healthy"] {
+        sqlx::query("INSERT INTO sessions(id,account,created,brain_cursor) VALUES($1,$2,$3,$4)")
+            .bind(session)
+            .bind(&account)
+            .bind(now())
+            .bind(since)
+            .execute(&app.store.0)
+            .await
+            .unwrap();
+    }
+    let accepted = submit("session").await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let receipt = to_bytes(accepted.into_body(), 4096).await.unwrap();
+    let operation: String =
+        sqlx::query_scalar("SELECT active_key FROM sessions WHERE id='session'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+    let before = billing::wallet(&app, &account).await.unwrap();
+    assert_eq!(before.reserved_micro_usd, 40_000);
+    let result = turns::reconcile(&app, "session").await;
+    let expected_reads = if last_cursor.is_empty() || since == last_cursor {
+        1
+    } else {
+        2
+    };
+    match mode {
+        TurnHistoryMode::Repeated => {
+            let error = result.expect_err("non-advancing history must reject before another read");
+            assert_eq!(error.1.code, "conflict");
+            assert_eq!(error.1.message, "turn history cursor did not advance");
+            assert_eq!(history.lock().await.reads.len(), expected_reads);
+        }
+        TurnHistoryMode::Empty => {
+            assert!(!result.unwrap());
+            assert_eq!(history.lock().await.reads.len(), 1);
+        }
+        TurnHistoryMode::Terminal => assert!(result.unwrap()),
+    }
+    assert_eq!(
+        history.lock().await.reads[0],
+        ("session".into(), since.into())
+    );
+    if !matches!(mode, TurnHistoryMode::Terminal) {
+        let wallet = billing::wallet(&app, &account).await.unwrap();
+        assert_eq!(wallet.balance_micro_usd, before.balance_micro_usd);
+        assert_eq!(wallet.reserved_micro_usd, before.reserved_micro_usd);
+        let pending: (String, String) = sqlx::query_as(
+            "SELECT s.active_key,t.outcome FROM sessions s JOIN brain_turns t ON t.operation=s.active_key WHERE s.id='session'",
+        )
+        .fetch_one(&app.store.0)
+        .await
+        .unwrap();
+        assert_eq!(pending, (operation, "pending".into()));
+    }
+    let reads_before = history.lock().await.reads.len();
+    let replay = submit("session").await.unwrap();
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(to_bytes(replay.into_body(), 4096).await.unwrap(), receipt);
+    assert_eq!(history.lock().await.reads.len(), reads_before);
+    assert_eq!(history.lock().await.dispatches, 1);
+
+    let settled = if matches!(mode, TurnHistoryMode::Repeated) {
+        history.lock().await.reads.clear();
+        assert_eq!(
+            submit("healthy").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(turns::maintain(&app).await.unwrap(), 1);
+        let history = history.lock().await;
+        assert_eq!(
+            history
+                .reads
+                .iter()
+                .filter(|(id, _)| id == "session")
+                .count(),
+            expected_reads
+        );
+        assert_eq!(
+            history
+                .reads
+                .iter()
+                .filter(|(id, _)| id == "healthy")
+                .count(),
+            1
+        );
+        assert_eq!(history.dispatches, 2);
+        drop(history);
+        let wallet = billing::wallet(&app, &account).await.unwrap();
+        assert_eq!(wallet.reserved_micro_usd, 40_000);
+        assert_eq!(wallet.balance_micro_usd, before.balance_micro_usd - 3);
+        2
+    } else {
+        1
+    };
+    history.lock().await.mode = TurnHistoryMode::Terminal;
+    assert!(turns::reconcile(&app, "session").await.unwrap());
+    assert!(turns::reconcile(&app, "session").await.unwrap());
+    let wallet = billing::wallet(&app, &account).await.unwrap();
+    assert_eq!(wallet.reserved_micro_usd, 0);
+    assert_eq!(
+        wallet.balance_micro_usd,
+        before.balance_micro_usd - 3 * settled
+    );
+    assert_eq!(history.lock().await.dispatches, settled as usize);
+    let outcome: String =
+        sqlx::query_scalar("SELECT outcome FROM brain_turns WHERE session='session'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+    assert_eq!(outcome, "settled");
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn turn_reconciliation_nonadvancing_first_page_preserves_pending_work() {
+    turn_history_progress(
+        TurnHistoryMode::Repeated,
+        "opaque/stalled",
+        "opaque/stalled",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_nonadvancing_later_page_preserves_pending_work() {
+    turn_history_progress(TurnHistoryMode::Repeated, "", "opaque/stalled").await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_rejects_empty_cursor_before_rereading() {
+    turn_history_progress(TurnHistoryMode::Repeated, "opaque/stalled", "").await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_empty_history_waits_for_correlated_terminal_evidence() {
+    turn_history_progress(TurnHistoryMode::Empty, "opaque/stalled", "opaque/stalled").await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_terminal_evidence_wins_over_nonadvancing_cursor() {
+    turn_history_progress(
+        TurnHistoryMode::Terminal,
+        "opaque/stalled",
+        "opaque/stalled",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn async_turns_retain_holds_through_dispatch_and_replay_without_dispatching_or_charging_twice()
  {

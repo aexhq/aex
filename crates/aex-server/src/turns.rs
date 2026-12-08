@@ -215,6 +215,7 @@ pub async fn reconcile(app: &App, session: &str) -> Result<bool> {
     let mut started = None;
     let mut ended = None;
     loop {
+        let before = cursor.clone();
         let page = app.brain.history(&account, session, &cursor).await?;
         if page.events.is_empty() {
             break;
@@ -244,6 +245,9 @@ pub async fn reconcile(app: &App, session: &str) -> Result<bool> {
         }
         if ended.is_some() {
             break;
+        }
+        if cursor.is_empty() || cursor == before {
+            return Err(Error::conflict("turn history cursor did not advance"));
         }
     }
     let status = app.brain.summary(&account, session).await?.status;
