@@ -57,6 +57,9 @@ pub async fn send(
     }
     crate::admission::disk(app).await?;
     reconcile(app, session).await?;
+    // Keep the upstream read outside the account lock and database transaction.
+    // A concurrently completed claim still takes precedence over a failed read.
+    let summary = app.brain.summary(&p.account, session).await;
     let mut tx = app.store.0.begin().await?;
     let operation = match Store::claim_in(
         &mut tx,
@@ -71,7 +74,7 @@ pub async fn send(
         Claim::Complete(reply) => return crate::http::saved(reply),
         Claim::New(operation) => operation,
     };
-    if app.brain.summary(&p.account, session).await?.status != "idle" {
+    if summary?.status != "idle" {
         return Err(Error::conflict("session must be idle before sending"));
     }
     Store::reserve_turn_in(&mut tx, p, session, &operation, &app.config.limits).await?;

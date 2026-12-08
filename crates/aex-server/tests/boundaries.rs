@@ -255,6 +255,338 @@ async fn rejected_turn_keys_retry_after_restart_but_unknown_dispatches_do_not() 
     server.abort();
 }
 
+async fn stalled_turn_admissions(clients: usize) {
+    use axum::{Router, routing::get};
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Semaphore, task::JoinSet};
+
+    let (_dir, mut app, p, _) = app().await;
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let upstream = Router::new().route(
+        "/sessions/{id}",
+        get({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    Arc::make_mut(&mut app.config).brain_url = format!("http://{}", socket.local_addr().unwrap());
+    app.brain = aex_server::brain::Brain::new(&app.config, "b".repeat(32)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
+    let mut senders = JoinSet::new();
+    for index in 0..clients {
+        let principal = if index == 0 {
+            p.clone()
+        } else {
+            let account = app.store.create_account(&app.config.limits).await.unwrap();
+            let (_, token) = app
+                .store
+                .issue_key(&account, &app.config.limits)
+                .await
+                .unwrap();
+            app.store.principal(&token).await.unwrap()
+        };
+        let id = format!("session-{index}");
+        sqlx::query("INSERT INTO sessions(id,account,created) VALUES($1,$2,$3)")
+            .bind(&id)
+            .bind(&principal.account)
+            .bind(aex_server::store::now())
+            .execute(&app.store.0)
+            .await
+            .unwrap();
+        let app = app.clone();
+        senders.spawn(async move {
+            aex_server::turns::send(
+                &app,
+                &principal,
+                &id,
+                &Default::default(),
+                axum::body::Bytes::from_static(
+                    br#"{"type":"user.message","text":"read","key":"stalled"}"#,
+                ),
+            )
+            .await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire_many(clients as u32))
+        .await
+        .expect("turns did not reach the controlled upstream reads")
+        .unwrap()
+        .forget();
+
+    let (ready, account_progress) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), app.store.ready()),
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            app.store.issue_key(&p.account, &app.config.limits),
+        ),
+    );
+    release.add_permits(clients);
+    while let Some(result) = senders.join_next().await {
+        assert_eq!(result.unwrap().err().unwrap().1.code, "ambiguous");
+    }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM claims")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap(),
+        0,
+        "failed status reads must not retain claims"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions WHERE active_key IS NOT NULL")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        matches!(ready, Ok(true)),
+        "stalled Brain reads exhausted the PostgreSQL pool"
+    );
+    assert!(
+        matches!(account_progress, Ok(Ok(_))),
+        "a stalled Brain read retained the account lock"
+    );
+}
+
+#[tokio::test]
+async fn turn_admission_stalled_summary_does_not_lock_the_account() {
+    stalled_turn_admissions(1).await;
+}
+
+#[tokio::test]
+async fn turn_admission_stalled_summaries_do_not_exhaust_the_pool() {
+    stalled_turn_admissions(8).await;
+}
+
+#[tokio::test]
+async fn turn_admission_completed_receipt_wins_over_failed_or_busy_summary() {
+    use axum::{
+        Json, Router,
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use http_body_util::BodyExt;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::sync::Semaphore;
+
+    for unavailable in [true, false] {
+        let (_dir, mut app, p, _) = app().await;
+        sqlx::query("INSERT INTO sessions(id,account,created) VALUES('session',$1,$2)")
+            .bind(&p.account)
+            .bind(aex_server::store::now())
+            .execute(&app.store.0)
+            .await
+            .unwrap();
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let upstream = Router::new()
+            .route(
+                "/sessions/session",
+                get({
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    move || {
+                        let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        async move {
+                            let mut value = summary("session");
+                            if first {
+                                entered.add_permits(1);
+                                release.acquire().await.unwrap().forget();
+                                if unavailable {
+                                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                                }
+                                value.status = "running".into();
+                            }
+                            Json(value).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/sessions/session/events",
+                post({
+                    let dispatches = dispatches.clone();
+                    move |Json(input): Json<serde_json::Value>| {
+                        dispatches.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            (StatusCode::ACCEPTED, Json(serde_json::json!({
+                                "id":"accepted", "cursor":"cursor:accepted",
+                                "time":"2026-10-20T00:00:00Z", "type":"user.message", "data":input,
+                            })))
+                        }
+                    }
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut app.config).brain_url =
+            format!("http://{}", socket.local_addr().unwrap());
+        app.brain = aex_server::brain::Brain::new(&app.config, "b".repeat(32)).unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
+        let body = axum::body::Bytes::from_static(
+            br#"{"type":"user.message","text":"read","key":"same"}"#,
+        );
+        let first = tokio::spawn({
+            let app = app.clone();
+            let p = p.clone();
+            let body = body.clone();
+            async move { aex_server::turns::send(&app, &p, "session", &Default::default(), body).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .expect("first caller did not reach the controlled status read")
+            .unwrap()
+            .forget();
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            aex_server::turns::send(&app, &p, "session", &Default::default(), body),
+        )
+        .await;
+        release.add_permits(1);
+        let first = first.await.unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let second = second
+            .expect("another admission could not pass the stalled status read")
+            .unwrap();
+        let first = first.expect("the authoritative receipt must win over the status read");
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            first.into_body().collect().await.unwrap().to_bytes(),
+            second.into_body().collect().await.unwrap().to_bytes()
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn turn_admission_concurrent_status_reads_still_dispatch_only_one_turn() {
+    use axum::{Json, Router, routing::get};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::{sync::Semaphore, task::JoinSet};
+
+    let (_dir, mut app, p, _) = app().await;
+    sqlx::query("INSERT INTO sessions(id,account,created) VALUES('session',$1,$2)")
+        .bind(&p.account)
+        .bind(aex_server::store::now())
+        .execute(&app.store.0)
+        .await
+        .unwrap();
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let upstream = Router::new()
+        .route(
+            "/sessions/session",
+            get(|| async { Json(summary("session")) }),
+        )
+        .route(
+            "/sessions/session/events",
+            get(|| async { Json(serde_json::json!({"events":[]})) }).post({
+                let entered = entered.clone();
+                let release = release.clone();
+                let dispatches = dispatches.clone();
+                move |Json(input): Json<serde_json::Value>| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    dispatches.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({
+                                "id":"accepted", "cursor":"cursor:accepted",
+                                "time":"2026-10-20T00:00:00Z", "type":"user.message", "data":input,
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    Arc::make_mut(&mut app.config).brain_url = format!("http://{}", socket.local_addr().unwrap());
+    app.brain = aex_server::brain::Brain::new(&app.config, "b".repeat(32)).unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
+    let mut senders = JoinSet::new();
+    for index in 0..16 {
+        let app = app.clone();
+        let p = p.clone();
+        senders.spawn(async move {
+            let body = serde_json::json!({
+                "type":"user.message", "text":"read", "key":format!("request-{index}"),
+            });
+            aex_server::turns::send(
+                &app,
+                &p,
+                "session",
+                &Default::default(),
+                axum::body::Bytes::from(body.to_string()),
+            )
+            .await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .expect("no turn reached dispatch")
+        .unwrap()
+        .forget();
+    let rejected = tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..15 {
+            assert!(senders.join_next().await.unwrap().unwrap().is_err());
+        }
+    })
+    .await;
+    release.add_permits(16);
+    let mut accepted = 0;
+    while let Some(result) = senders.join_next().await {
+        assert_eq!(result.unwrap().unwrap().status(), StatusCode::ACCEPTED);
+        accepted += 1;
+    }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    rejected.expect("competing admissions did not settle without another dispatch");
+    assert_eq!(accepted, 1);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM claims WHERE state='complete'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn operation_claims_are_account_scoped_durable_and_never_resend_pending_work() {
     let (dir, app, p, _) = app().await;
