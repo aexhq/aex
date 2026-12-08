@@ -447,6 +447,424 @@ async fn reconciliation_resumes_after_a_concurrent_cursor_winner() {
 }
 
 #[tokio::test]
+async fn passive_history_work_tracks_pages_and_financial_boundaries() {
+    use aex_server::brain_contract::EventList;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    let (_directory, mut app, account) = app(100).await;
+    session(&app, &account, "passive").await;
+    sqlx::raw_sql(
+        "CREATE TABLE cursor_commits(
+            ordinal bigserial PRIMARY KEY,cursor text NOT NULL,
+            tokens bigint NOT NULL,charged bigint NOT NULL,closed boolean NOT NULL);
+        CREATE FUNCTION capture_cursor_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO cursor_commits(cursor,tokens,charged,closed) VALUES(
+                NEW.brain_cursor,
+                COALESCE((SELECT tokens FROM model_usage_totals WHERE account=NEW.account AND pricebook='tokens-v1'),0),
+                COALESCE((SELECT charged FROM model_usage_totals WHERE account=NEW.account AND pricebook='tokens-v1'),0),
+                NEW.model_complete);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER capture_cursor_commit AFTER UPDATE OF brain_cursor ON sessions
+            FOR EACH ROW EXECUTE FUNCTION capture_cursor_commit();",
+    ).execute(&app.store.0).await.unwrap();
+    let mut events = Vec::new();
+    for tokens in [3, 6, 3] {
+        events.push(request(
+            events.len() as u64 + 1,
+            "passive",
+            "completed",
+            usage(Some(tokens), Some(0)),
+        ));
+        for _ in 0..128 {
+            events.push(event(
+                events.len() as u64 + 1,
+                "assistant.message",
+                json!({"text":"observed"}),
+            ));
+        }
+    }
+    events.push(event(
+        events.len() as u64 + 1,
+        "session.status",
+        json!({"status":"closed"}),
+    ));
+    let events = Arc::new(events);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let server = brain_server(
+        &mut app,
+        Router::new().route(
+            "/sessions/passive/events",
+            get({
+                let reads = reads.clone();
+                move |Query(query): Query<BTreeMap<String, String>>| {
+                    let events = events.clone();
+                    let reads = reads.clone();
+                    async move {
+                        assert!(reads.fetch_add(1, Ordering::SeqCst) < 14);
+                        let after = query.get("after").cloned().unwrap_or_default();
+                        let position = if after.is_empty() {
+                            0
+                        } else {
+                            after.strip_prefix("cursor:").unwrap().parse().unwrap()
+                        };
+                        let page: Vec<_> = events.iter().skip(position).take(32).cloned().collect();
+                        let next_cursor = page
+                            .last()
+                            .and_then(|event| event.cursor.clone())
+                            .unwrap_or(after);
+                        Json(EventList {
+                            events: page,
+                            next_cursor,
+                        })
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    model_usage::reconcile(&app, "passive").await.unwrap();
+    let commits: Vec<(String, i64, i64, bool)> =
+        sqlx::query_as("SELECT cursor,tokens,charged,closed FROM cursor_commits ORDER BY ordinal")
+            .fetch_all(&app.store.0)
+            .await
+            .unwrap();
+    let money: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(delta)::bigint FROM credit_ledger WHERE account=$1 AND kind='usage'",
+    )
+    .bind(&account)
+    .fetch_one(&app.store.0)
+    .await
+    .unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM model_usage_receipts")
+        .fetch_one(&app.store.0)
+        .await
+        .unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    app.store.0.close().await;
+    assert_eq!(money, (3, -1));
+    assert_eq!(receipts, 3);
+    for expected in [
+        ("cursor:1", 3, 1, false),
+        ("cursor:130", 6, 2, false),
+        ("cursor:259", 3, 1, false),
+        ("cursor:388", 3, 1, true),
+    ] {
+        let actual = commits.iter().find(|row| row.0 == expected.0).unwrap();
+        assert_eq!((actual.0.as_str(), actual.1, actual.2, actual.3), expected);
+    }
+    for (cursor, tokens, charged, closed) in &commits {
+        let sequence: u64 = cursor.strip_prefix("cursor:").unwrap().parse().unwrap();
+        let expected = if (130..259).contains(&sequence) {
+            (6, 2)
+        } else {
+            (3, 1)
+        };
+        assert_eq!((*tokens, *charged), expected);
+        assert_eq!(*closed, sequence == 388);
+    }
+    let pages = reads.load(Ordering::SeqCst) - 1;
+    println!(
+        "passive history: pages={pages}, cursor_commits={}",
+        commits.len()
+    );
+    assert!(
+        commits.len() <= pages + 2 * receipts as usize + 1,
+        "passive messages must not each require a cursor commit"
+    );
+}
+
+#[tokio::test]
+async fn passive_history_preserves_valid_prefix_before_invalid_cursor_and_recovers() {
+    use aex_server::brain_contract::EventList;
+    use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+    use std::collections::BTreeMap;
+
+    for invalid in [None, Some(""), Some("cursor:3"), Some("cursor:\0invalid")] {
+        let (_directory, mut app, account) = app(100).await;
+        session(&app, &account, "prefix").await;
+        assert!(
+            record(
+                &app,
+                "prefix",
+                &request(1, "prefix", "completed", usage(Some(3), Some(0)))
+            )
+            .await
+        );
+        sqlx::query("UPDATE sessions SET model_observed_at=0 WHERE id='prefix'")
+            .execute(&app.store.0)
+            .await
+            .unwrap();
+        let mut malformed = event(4, "assistant.message", json!({"text":"malformed"}));
+        malformed.cursor = invalid.map(str::to_owned);
+        let corrected = request(5, "prefix", "completed", usage(Some(6), Some(0)));
+        let server = brain_server(
+            &mut app,
+            Router::new().route(
+                "/sessions/prefix/events",
+                get(move |Query(query): Query<BTreeMap<String, String>>| {
+                    let malformed = malformed.clone();
+                    let corrected = corrected.clone();
+                    async move {
+                        let after = query["after"].clone();
+                        let events = match after.as_str() {
+                            "cursor:1" => vec![
+                                event(2, "assistant.message", json!({"text":"first"})),
+                                event(3, "assistant.message", json!({"text":"second"})),
+                                malformed,
+                                corrected,
+                            ],
+                            "cursor:3" => vec![corrected],
+                            "cursor:5" => Vec::new(),
+                            _ => panic!("unexpected history cursor: {after}"),
+                        };
+                        let next_cursor = events
+                            .last()
+                            .and_then(|event| event.cursor.clone())
+                            .unwrap_or(after);
+                        Json(EventList {
+                            events,
+                            next_cursor,
+                        })
+                    }
+                }),
+            ),
+        )
+        .await;
+        let error = model_usage::reconcile(&app, "prefix").await.unwrap_err();
+        assert_eq!(
+            error.0,
+            match invalid {
+                Some("" | "cursor:3") => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        );
+        let saved: (String, i64) =
+            sqlx::query_as("SELECT brain_cursor,model_observed_at FROM sessions WHERE id='prefix'")
+                .fetch_one(&app.store.0)
+                .await
+                .unwrap();
+        assert_eq!(saved, ("cursor:3".into(), 0));
+        let totals = model_usage::totals(&app.store, &account).await.unwrap();
+        assert_eq!(
+            (totals.reported_input_tokens, totals.charged_micro_usd),
+            (3, 1)
+        );
+        model_usage::reconcile(&app, "prefix").await.unwrap();
+        let totals = model_usage::totals(&app.store, &account).await.unwrap();
+        assert_eq!(
+            (totals.reported_input_tokens, totals.charged_micro_usd),
+            (6, 2)
+        );
+        let saved: (String, i64) =
+            sqlx::query_as("SELECT brain_cursor,model_observed_at FROM sessions WHERE id='prefix'")
+                .fetch_one(&app.store.0)
+                .await
+                .unwrap();
+        assert_eq!(saved.0, "cursor:5");
+        assert!(saved.1 > 0);
+        let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM model_usage_receipts")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+        assert_eq!(receipts, 2);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        app.store.0.close().await;
+    }
+}
+
+#[tokio::test]
+async fn passive_history_preserves_financial_evidence_after_same_page_cursor_cycles() {
+    use aex_server::brain_contract::EventList;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::BTreeMap;
+
+    let (_directory, mut app, account) = app(100).await;
+    session(&app, &account, "page-cycle").await;
+    assert!(
+        record(
+            &app,
+            "page-cycle",
+            &request(1, "page-cycle", "completed", usage(Some(3), Some(0)))
+        )
+        .await
+    );
+    let server = brain_server(
+        &mut app,
+        Router::new().route(
+            "/sessions/page-cycle/events",
+            get(|Query(query): Query<BTreeMap<String, String>>| async move {
+                let after = query["after"].clone();
+                let events = match after.as_str() {
+                    "cursor:1" => {
+                        let mut events: Vec<_> = (2..=5)
+                            .map(|sequence| {
+                                event(sequence, "assistant.message", json!({"text":"observed"}))
+                            })
+                            .collect();
+                        events[2].cursor = Some("cursor:2".into());
+                        events[3].cursor = Some("cursor:1".into());
+                        events.push(request(
+                            6,
+                            "page-cycle",
+                            "completed",
+                            usage(Some(6), Some(0)),
+                        ));
+                        events
+                    }
+                    "cursor:6" => Vec::new(),
+                    _ => panic!("unexpected history cursor: {after}"),
+                };
+                let next_cursor = events
+                    .last()
+                    .and_then(|event| event.cursor.clone())
+                    .unwrap_or(after);
+                Json(EventList {
+                    events,
+                    next_cursor,
+                })
+            }),
+        ),
+    )
+    .await;
+    model_usage::reconcile(&app, "page-cycle").await.unwrap();
+    let totals = model_usage::totals(&app.store, &account).await.unwrap();
+    assert_eq!(
+        (totals.reported_input_tokens, totals.charged_micro_usd),
+        (6, 2)
+    );
+    let saved: (String, i64) =
+        sqlx::query_as("SELECT brain_cursor,model_observed_at FROM sessions WHERE id='page-cycle'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+    assert_eq!(saved.0, "cursor:6");
+    assert!(saved.1 > 0);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    app.store.0.close().await;
+}
+
+#[tokio::test]
+async fn passive_history_resumes_after_a_concurrent_financial_cursor_winner() {
+    use aex_server::brain_contract::EventList;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+    let (_directory, mut app, account) = app(100).await;
+    session(&app, &account, "passive-winner").await;
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let reads = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let initial = vec![
+        event(1, "assistant.message", json!({"text":"first"})),
+        event(2, "assistant.message", json!({"text":"second"})),
+    ];
+    let server = brain_server(
+        &mut app,
+        Router::new().route(
+            "/sessions/passive-winner/events",
+            get({
+                let entered = entered.clone();
+                let release = release.clone();
+                let reads = reads.clone();
+                let initial = initial.clone();
+                move |Query(query): Query<BTreeMap<String, String>>| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    let reads = reads.clone();
+                    let initial = initial.clone();
+                    async move {
+                        let after = query.get("after").cloned().unwrap_or_default();
+                        reads.lock().await.push(after.clone());
+                        let events = match after.as_str() {
+                            "" => {
+                                entered.add_permits(1);
+                                release.acquire().await.unwrap().forget();
+                                initial
+                            }
+                            "cursor:3" => vec![
+                                request(4, "winner", "completed", usage(Some(6), Some(0))),
+                                event(5, "assistant.message", json!({"text":"later"})),
+                                event(6, "session.status", json!({"status":"closed"})),
+                            ],
+                            "cursor:6" => Vec::new(),
+                            _ => panic!("unexpected history cursor: {after}"),
+                        };
+                        let next_cursor = events
+                            .last()
+                            .and_then(|event| event.cursor.clone())
+                            .unwrap_or(after);
+                        Json(EventList {
+                            events,
+                            next_cursor,
+                        })
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    let catchup = tokio::spawn({
+        let app = app.clone();
+        async move { model_usage::reconcile(&app, "passive-winner").await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    for event in &initial {
+        assert!(record(&app, "passive-winner", event).await);
+    }
+    assert!(
+        record(
+            &app,
+            "passive-winner",
+            &request(3, "winner", "completed", usage(Some(3), Some(0)))
+        )
+        .await
+    );
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(*reads.lock().await, ["", "cursor:3", "cursor:6"]);
+    let totals = model_usage::totals(&app.store, &account).await.unwrap();
+    assert_eq!(
+        (totals.reported_input_tokens, totals.charged_micro_usd),
+        (6, 2)
+    );
+    let saved: (String, bool) = sqlx::query_as(
+        "SELECT brain_cursor,model_complete FROM sessions WHERE id='passive-winner'",
+    )
+    .fetch_one(&app.store.0)
+    .await
+    .unwrap();
+    assert_eq!(saved, ("cursor:6".into(), true));
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM model_usage_receipts")
+        .fetch_one(&app.store.0)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 2);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    app.store.0.close().await;
+}
+
+#[tokio::test]
 async fn enforcement_isolates_a_locked_account_and_an_unavailable_session() {
     use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
     use std::{
