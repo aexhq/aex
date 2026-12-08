@@ -42,10 +42,10 @@ export class AexSessionHandle {
     const signal = options.signal ?? AbortSignal.timeout(300000);
     const events: Event[] = [];
     let cursor = options.after ?? "";
+    const cursors = new Set([cursor]);
     let finalCatchUp = false;
     for (;;) {
       signal.throwIfAborted();
-      const previous = cursor;
       const page = await this.client.history(this.id, cursor, 1000, signal);
       cursor = page.next_cursor;
       for (const event of page.events) {
@@ -60,7 +60,8 @@ export class AexSessionHandle {
           return { input_id: input, session: this.state, events, output: typeof message?.text === "string" ? message.text : undefined };
         }
       }
-      if (page.events.length > 0 && cursor === previous) throw new Error("session history did not advance");
+      if (page.events.length > 0 && (!cursor || cursors.has(cursor))) throw new Error("session history did not advance");
+      cursors.add(cursor);
       if (page.events.length === 1000) continue;
       if (finalCatchUp) throw new Error("turn outcome unavailable after interruption or recovery");
       const current = await this.client.get(this.id, signal);
@@ -83,10 +84,12 @@ export class AexSessionHandle {
   async transcript(): Promise<Event[]> {
     const events: Event[] = [];
     let cursor = "";
+    const cursors = new Set([cursor]);
     for (;;) {
       const page = await this.history(cursor, 1000);
       if (!page.events.length) return events;
-      if (page.next_cursor === cursor) throw new Error("session history did not advance");
+      if (!page.next_cursor || cursors.has(page.next_cursor)) throw new Error("session history did not advance");
+      cursors.add(page.next_cursor);
       events.push(...page.events);
       cursor = page.next_cursor;
     }
