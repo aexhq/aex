@@ -512,7 +512,7 @@ async fn turn_admission_concurrent_status_reads_still_dispatch_only_one_turn() {
         )
         .route(
             "/sessions/session/events",
-            get(|| async { Json(serde_json::json!({"events":[]})) }).post({
+            get(|| async { Json(aex_server::brain_contract::EventList::default()) }).post({
                 let entered = entered.clone();
                 let release = release.clone();
                 let dispatches = dispatches.clone();
@@ -563,7 +563,11 @@ async fn turn_admission_concurrent_status_reads_still_dispatch_only_one_turn() {
         .forget();
     let rejected = tokio::time::timeout(Duration::from_secs(5), async {
         for _ in 0..15 {
-            assert!(senders.join_next().await.unwrap().unwrap().is_err());
+            let error = senders.join_next().await.unwrap().unwrap().unwrap_err();
+            assert!(
+                matches!(error.1.code.as_str(), "overloaded" | "ambiguous"),
+                "unexpected admission failure: {error:?}"
+            );
         }
     })
     .await;
