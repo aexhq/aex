@@ -12,6 +12,8 @@ Creation claims and accepted turn receipts survive a gateway restart. For ambigu
 
 Model evidence projection, immutable event receipt, account/pricebook totals, wallet adjustment and opaque cursor share one PostgreSQL commit. That commit is the linearization point; observation and enforcement remain asynchronous. Replaying a known event at another cursor cannot restore its older quantities or repeat money. Reusing an event identity with another body fails.
 
+History scans combine cursor-only progress within each page; model evidence and session status retain separate commits. Invalid cursors fail without discarding committed progress or renewing observation freshness.
+
 Physical attempts supersede logical aggregates rather than adding them twice. Terminal quantities can be replaced; corrections append debits or wallet credits at captured prices. Missing usage stays unknown; known terminal lower bounds can be charged and estimates remain separate. Financial records survive content deletion. See [billing](billing.md).
 
 A sandbox allocation intent is durable before dispatch and tagged at the provider. Reconcile unknown allocation identities before any funding release. If the start time is unknown, terminating a discovered resource is insufficient evidence for a zero charge. Record provider-supported cumulative usage through the operator's `record_metered_usage` command; terminal evidence can settle a revoked grant.

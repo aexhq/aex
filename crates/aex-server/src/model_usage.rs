@@ -547,6 +547,16 @@ pub async fn record(app: &App, session: &str, after: &str, event: &Event) -> Res
     tx.commit().await?;
     Ok(true)
 }
+
+fn passive_advance(event: &Event, after: &str) -> bool {
+    !matches!(event.r#type.as_str(), "model.request" | "session.status")
+        && event
+            .cursor
+            .as_deref()
+            // PostgreSQL text rejects NUL; preserve that event's failure boundary.
+            .is_some_and(|cursor| !cursor.is_empty() && !cursor.contains('\0') && cursor != after)
+}
+
 pub async fn reconcile(app: &App, session: &str) -> Result<()> {
     let state = sqlx::query(
         "SELECT s.account,s.model_complete,EXISTS(
@@ -576,7 +586,21 @@ pub async fn reconcile(app: &App, session: &str) -> Result<()> {
             break;
         }
         let mut cursor = after;
-        for event in page.events {
+        let mut events = page.events.into_iter().peekable();
+        while let Some(mut event) = events.next() {
+            // Keep financial/status commits separate and flush valid passive
+            // prefixes before an invalid cursor, without skipping its error.
+            if passive_advance(&event, &cursor) {
+                while let Some(next) = events.next_if(|next| {
+                    event
+                        .cursor
+                        .as_deref()
+                        .is_some_and(|previous| passive_advance(next, previous))
+                        && next.cursor.as_deref() != Some(cursor.as_str())
+                }) {
+                    event = next;
+                }
+            }
             if !record(app, session, &cursor, &event).await? {
                 break;
             }
