@@ -331,3 +331,77 @@ test("transcript rejects a non-advancing page without retrying or poisoning late
     });
   }
 });
+
+for (const method of ["transcript", "outcome"]) {
+  test(`${method} rejects cyclic history and permits a fresh traversal`, async t => {
+    const cases = [
+      ["nonadjacent cycle", ["one", "two", "one"]],
+      ["empty cursor reset", ["one", ""]],
+    ];
+    if (method === "outcome") cases.push(["return to accepted cursor", ["one", "accepted"]]);
+    for (const [name, next] of cases) {
+      await t.test(name, async () => {
+        const cursors = [];
+        let recovered = false;
+        const answer = { id: "answer", cursor: "one", input_id: "input",
+          type: "assistant.message", time: "2026-10-20T00:00:00Z", data: { text: "retained answer" } };
+        const done = { id: "done", cursor: "done", input_id: "input",
+          type: "session.status", time: "2026-10-20T00:00:00Z", data: { status: "idle" } };
+        const client = new Brain("http://127.0.0.1", "fixture", async (url, init) => {
+          assert.equal(init.method ?? "GET", "GET", "history recovery must not replay an action");
+          const request = new URL(url);
+          if (request.pathname === "/sessions/session") return Response.json({ id: "session", status: recovered ? "idle" : "running" });
+          assert.equal(request.pathname, "/sessions/session/events");
+          const after = request.searchParams.get("after") ?? "";
+          cursors.push(after);
+          if (recovered) {
+            return Response.json(method === "outcome" ? { events: [answer, done], next_cursor: "done" } :
+              { events: after ? [] : [answer], next_cursor: after || "one" });
+          }
+          // Terminate the old loop independently of the progress assertion.
+          if (cursors.length > next.length) {
+            return Response.json({ events: method === "outcome" ? [answer, done] : [], next_cursor: "done" });
+          }
+          return Response.json({ events: [answer], next_cursor: next[cursors.length - 1] });
+        });
+        try {
+          const session = new AexSessionHandle(client, { id: "session", status: "running" });
+          const read = () => method === "transcript" ? session.transcript() : session.outcome("input", { after: "accepted" });
+          await assert.rejects(read(), /session history did not advance/);
+          assert.deepEqual(cursors, [method === "transcript" ? "" : "accepted", ...next.slice(0, -1)]);
+          recovered = true;
+          cursors.length = 0;
+          const result = await read();
+          assert.deepEqual(method === "transcript" ? result : result.events, method === "transcript" ? [answer] : [answer, done]);
+          assert.deepEqual(cursors, method === "transcript" ? ["", "one"] : ["accepted"]);
+        } finally { await client.dispose(); }
+      });
+    }
+  });
+}
+
+test("outcome preserves empty waits and terminal evidence at an earlier cursor", async () => {
+  const cursors = [];
+  let summaries = 0;
+  const session = new AexSessionHandle({
+    async history(id, after) {
+      cursors.push(after);
+      if (cursors.length === 1) return {
+        events: [{ input_id: "another-input", type: "assistant.message", data: { text: "unrelated" } }],
+        next_cursor: "one",
+      };
+      if (cursors.length === 2) return { events: [], next_cursor: "one" };
+      return { events: [
+        { input_id: "input", type: "assistant.message", data: { text: "retained answer" } },
+        { input_id: "input", type: "session.status", data: { status: "idle" } },
+      ], next_cursor: "accepted" };
+    },
+    async get() { return { id: "session", status: ++summaries === 3 ? "idle" : "running" }; },
+    async send() { assert.fail("outcome recovery must remain passive"); },
+  }, { id: "session", status: "running" });
+  const result = await session.outcome("input", { after: "accepted" });
+  assert.equal(result.output, "retained answer");
+  assert.equal(result.events.length, 2);
+  assert.deepEqual(cursors, ["accepted", "one", "one"]);
+  assert.equal(summaries, 3);
+});
