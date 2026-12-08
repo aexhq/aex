@@ -677,6 +677,8 @@ async fn workload_keys_read_billing_but_cannot_accept_prices_or_create_payments(
 #[derive(Clone, Copy)]
 enum TurnHistoryMode {
     Repeated,
+    Cyclic,
+    CyclicTerminal,
     Empty,
     Terminal,
 }
@@ -695,6 +697,12 @@ async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: 
     };
     use std::{collections::BTreeMap, sync::Arc};
 
+    let cycle_reads = if since == "opaque/cycle" { 2 } else { 3 };
+    let expected_reads = match mode {
+        TurnHistoryMode::Cyclic | TurnHistoryMode::CyclicTerminal => cycle_reads,
+        _ if last_cursor.is_empty() || since == last_cursor => 1,
+        _ => 2,
+    };
     struct History {
         mode: TurnHistoryMode,
         accepted: BTreeMap<String, Event>,
@@ -751,12 +759,22 @@ async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: 
                         // End the old loop deterministically; rejection must precede this fallback.
                         if matches!(mode, TurnHistoryMode::Empty)
                             || (matches!(mode, TurnHistoryMode::Repeated) && calls > 2)
+                            || (matches!(mode, TurnHistoryMode::Cyclic) && calls > cycle_reads)
                         {
                             return Json(EventList {
                                 events: Vec::new(),
                                 next_cursor: after,
                             });
                         }
+                        let last_cursor = if matches!(
+                            mode,
+                            TurnHistoryMode::Cyclic | TurnHistoryMode::CyclicTerminal
+                        ) && calls % 2 == 0
+                        {
+                            "opaque/cycle"
+                        } else {
+                            last_cursor
+                        };
                         let accepted = history.accepted.get(&session).unwrap().clone();
                         let status =
                             |id: &str, cursor: &str, input: &str, status: &str, time: &str| Event {
@@ -780,7 +798,10 @@ async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: 
                                 status(
                                     "terminal",
                                     last_cursor,
-                                    if matches!(mode, TurnHistoryMode::Terminal) {
+                                    if matches!(mode, TurnHistoryMode::Terminal)
+                                        || (matches!(mode, TurnHistoryMode::CyclicTerminal)
+                                            && calls == cycle_reads)
+                                    {
                                         &accepted.id
                                     } else {
                                         "another-input"
@@ -867,13 +888,8 @@ async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: 
     let before = billing::wallet(&app, &account).await.unwrap();
     assert_eq!(before.reserved_micro_usd, 40_000);
     let result = turns::reconcile(&app, "session").await;
-    let expected_reads = if last_cursor.is_empty() || since == last_cursor {
-        1
-    } else {
-        2
-    };
     match mode {
-        TurnHistoryMode::Repeated => {
+        TurnHistoryMode::Repeated | TurnHistoryMode::Cyclic => {
             let error = result.expect_err("non-advancing history must reject before another read");
             assert_eq!(error.1.code, "conflict");
             assert_eq!(error.1.message, "turn history cursor did not advance");
@@ -883,13 +899,21 @@ async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: 
             assert!(!result.unwrap());
             assert_eq!(history.lock().await.reads.len(), 1);
         }
-        TurnHistoryMode::Terminal => assert!(result.unwrap()),
+        TurnHistoryMode::Terminal | TurnHistoryMode::CyclicTerminal => {
+            assert!(result.unwrap());
+            if matches!(mode, TurnHistoryMode::CyclicTerminal) {
+                assert_eq!(history.lock().await.reads.len(), expected_reads);
+            }
+        }
     }
     assert_eq!(
         history.lock().await.reads[0],
         ("session".into(), since.into())
     );
-    if !matches!(mode, TurnHistoryMode::Terminal) {
+    if !matches!(
+        mode,
+        TurnHistoryMode::Terminal | TurnHistoryMode::CyclicTerminal
+    ) {
         let wallet = billing::wallet(&app, &account).await.unwrap();
         assert_eq!(wallet.balance_micro_usd, before.balance_micro_usd);
         assert_eq!(wallet.reserved_micro_usd, before.reserved_micro_usd);
@@ -908,7 +932,7 @@ async fn turn_history_progress(mode: TurnHistoryMode, since: &str, last_cursor: 
     assert_eq!(history.lock().await.reads.len(), reads_before);
     assert_eq!(history.lock().await.dispatches, 1);
 
-    let settled = if matches!(mode, TurnHistoryMode::Repeated) {
+    let settled = if matches!(mode, TurnHistoryMode::Repeated | TurnHistoryMode::Cyclic) {
         history.lock().await.reads.clear();
         assert_eq!(
             submit("healthy").await.unwrap().status(),
@@ -979,6 +1003,21 @@ async fn turn_reconciliation_nonadvancing_later_page_preserves_pending_work() {
 #[tokio::test]
 async fn turn_reconciliation_rejects_empty_cursor_before_rereading() {
     turn_history_progress(TurnHistoryMode::Repeated, "opaque/stalled", "").await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_rejects_a_nonadjacent_cursor_cycle() {
+    turn_history_progress(TurnHistoryMode::Cyclic, "", "opaque/stalled").await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_rejects_a_cycle_to_the_original_cursor() {
+    turn_history_progress(TurnHistoryMode::Cyclic, "opaque/cycle", "opaque/stalled").await;
+}
+
+#[tokio::test]
+async fn turn_reconciliation_terminal_evidence_wins_over_a_cursor_cycle() {
+    turn_history_progress(TurnHistoryMode::CyclicTerminal, "", "opaque/stalled").await;
 }
 
 #[tokio::test]

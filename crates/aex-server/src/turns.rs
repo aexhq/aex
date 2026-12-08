@@ -13,6 +13,7 @@ use axum::{
 };
 use serde_json::json;
 use sqlx::Row;
+use std::collections::HashSet;
 
 pub async fn send(
     app: &App,
@@ -212,10 +213,10 @@ pub async fn reconcile(app: &App, session: &str) -> Result<bool> {
     let mut input = turn.get::<Option<String>, _>("input_id");
     let mut accepted = turn.get::<Option<String>, _>("accepted");
     let mut cursor: String = turn.get("since_cursor");
+    let mut visited = HashSet::from([cursor.clone()]);
     let mut started = None;
     let mut ended = None;
     loop {
-        let before = cursor.clone();
         let page = app.brain.history(&account, session, &cursor).await?;
         if page.events.is_empty() {
             break;
@@ -246,7 +247,7 @@ pub async fn reconcile(app: &App, session: &str) -> Result<bool> {
         if ended.is_some() {
             break;
         }
-        if cursor.is_empty() || cursor == before {
+        if cursor.is_empty() || !visited.insert(cursor.clone()) {
             return Err(Error::conflict("turn history cursor did not advance"));
         }
     }

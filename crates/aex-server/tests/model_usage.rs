@@ -248,6 +248,204 @@ async fn partial_receipts_do_not_renew_freshness_and_retry_keeps_committed_charg
     app.store.0.close().await;
 }
 
+async fn model_usage_cursor_cycle(resume: bool) {
+    use aex_server::brain_contract::EventList;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let (_directory, mut app, account) = app(100).await;
+    session(&app, &account, "cycle").await;
+    let receipt = request(1, "cycle", "completed", usage(Some(3), Some(0)));
+    let second = event(2, "assistant.message", json!({"text":"observed"}));
+    if resume {
+        assert!(record(&app, "cycle", &receipt).await);
+    }
+    sqlx::query("UPDATE sessions SET model_observed_at=0 WHERE id='cycle'")
+        .execute(&app.store.0)
+        .await
+        .unwrap();
+    let reads = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = brain_server(
+        &mut app,
+        Router::new().route(
+            "/sessions/cycle/events",
+            get({
+                let reads = reads.clone();
+                let recovered = recovered.clone();
+                move |Query(query): Query<BTreeMap<String, String>>| {
+                    let reads = reads.clone();
+                    let recovered = recovered.clone();
+                    let receipt = receipt.clone();
+                    let second = second.clone();
+                    async move {
+                        let after = query.get("after").cloned().unwrap_or_default();
+                        let mut reads = reads.lock().await;
+                        reads.push(after.clone());
+                        let events = if recovered.load(std::sync::atomic::Ordering::SeqCst) {
+                            match after.as_str() {
+                                "cursor:1" => vec![second],
+                                "cursor:2" => Vec::new(),
+                                _ => panic!("unexpected recovered cursor: {after}"),
+                            }
+                        } else if reads.len() > if resume { 2 } else { 3 } {
+                            // Bound the old loop without accepting its successful fallback.
+                            Vec::new()
+                        } else if after == "cursor:1" {
+                            vec![second]
+                        } else {
+                            assert!(after.is_empty() || after == "cursor:2");
+                            vec![receipt]
+                        };
+                        let next_cursor = events
+                            .last()
+                            .and_then(|event| event.cursor.clone())
+                            .unwrap_or(after);
+                        Json(EventList {
+                            events,
+                            next_cursor,
+                        })
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    let error = model_usage::reconcile(&app, "cycle")
+        .await
+        .expect_err("cyclic history must reject before another read");
+    assert_eq!(error.1.code, "conflict");
+    assert_eq!(error.1.message, "model usage cursor did not advance");
+    let expected = if resume {
+        vec!["cursor:1", "cursor:2"]
+    } else {
+        vec!["", "cursor:1", "cursor:2"]
+    };
+    assert_eq!(*reads.lock().await, expected);
+    let observed: i64 =
+        sqlx::query_scalar("SELECT model_observed_at FROM sessions WHERE id='cycle'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+    assert_eq!(observed, 0);
+    let totals = model_usage::totals(&app.store, &account).await.unwrap();
+    assert_eq!(
+        (totals.reported_input_tokens, totals.charged_micro_usd),
+        (3, 1)
+    );
+    recovered.store(true, std::sync::atomic::Ordering::SeqCst);
+    model_usage::reconcile(&app, "cycle").await.unwrap();
+    let saved: (String, i64) =
+        sqlx::query_as("SELECT brain_cursor,model_observed_at FROM sessions WHERE id='cycle'")
+            .fetch_one(&app.store.0)
+            .await
+            .unwrap();
+    assert_eq!(saved.0, "cursor:2");
+    assert!(saved.1 > 0);
+    let ledger: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(delta)::bigint FROM credit_ledger WHERE account=$1 AND kind='usage'",
+    )
+    .bind(&account)
+    .fetch_one(&app.store.0)
+    .await
+    .unwrap();
+    assert_eq!(ledger, (1, -1));
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    app.store.0.close().await;
+}
+
+#[tokio::test]
+async fn reconciliation_rejects_a_nonadjacent_cursor_cycle_without_renewing_freshness() {
+    model_usage_cursor_cycle(false).await;
+}
+
+#[tokio::test]
+async fn reconciliation_rejects_a_cycle_to_the_original_cursor_without_repeating_charges() {
+    model_usage_cursor_cycle(true).await;
+}
+
+#[tokio::test]
+async fn reconciliation_resumes_after_a_concurrent_cursor_winner() {
+    use aex_server::brain_contract::EventList;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+    let (_directory, mut app, account) = app(100).await;
+    session(&app, &account, "winner").await;
+    let events = vec![
+        request(1, "winner", "started", usage(None, None)),
+        request(2, "winner", "completed", usage(Some(3), Some(0))),
+    ];
+    let reads = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = brain_server(
+        &mut app,
+        Router::new().route(
+            "/sessions/winner/events",
+            get({
+                let reads = reads.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                let events = events.clone();
+                move |Query(query): Query<BTreeMap<String, String>>| {
+                    let reads = reads.clone();
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    let events = events.clone();
+                    async move {
+                        let after = query.get("after").cloned().unwrap_or_default();
+                        reads.lock().await.push(after.clone());
+                        if after.is_empty() {
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                            Json(EventList {
+                                events,
+                                next_cursor: "cursor:2".into(),
+                            })
+                        } else {
+                            assert_eq!(after, "cursor:2");
+                            Json(EventList {
+                                events: Vec::new(),
+                                next_cursor: after,
+                            })
+                        }
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    let catchup = tokio::spawn({
+        let app = app.clone();
+        async move { model_usage::reconcile(&app, "winner").await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    for event in &events {
+        assert!(record(&app, "winner", event).await);
+    }
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(*reads.lock().await, ["", "cursor:2"]);
+    let totals = model_usage::totals(&app.store, &account).await.unwrap();
+    assert_eq!(
+        (totals.reported_input_tokens, totals.charged_micro_usd),
+        (3, 1)
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    app.store.0.close().await;
+}
+
 #[tokio::test]
 async fn enforcement_isolates_a_locked_account_and_an_unavailable_session() {
     use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
