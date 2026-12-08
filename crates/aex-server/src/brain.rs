@@ -96,9 +96,18 @@ impl Brain {
         serde_json::from_slice(&self.bytes(response).await?).map_err(|_| Error::internal())
     }
     pub async fn history(&self, tenant: &str, id: &str, after: &str) -> Result<EventList> {
+        self.history_page(tenant, id, after, 1000).await
+    }
+    pub(crate) async fn history_page(
+        &self,
+        tenant: &str,
+        id: &str,
+        after: &str,
+        limit: u16,
+    ) -> Result<EventList> {
         let query: String = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("after", after)
-            .append_pair("limit", "1000")
+            .append_pair("limit", &limit.to_string())
             .finish();
         let response = self
             .request(

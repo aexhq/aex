@@ -288,6 +288,44 @@
     {
       "type": "object",
       "properties": {
+        "account": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "const": "review_model_usage"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "account"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "const": "accept_model_usage"
+        },
+        "fingerprint": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "account",
+        "fingerprint"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "action": {
           "type": "string",
           "const": "orphans"

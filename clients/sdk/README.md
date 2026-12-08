@@ -23,4 +23,9 @@ try {
 
 For structured output, install Zod 4.6.7 and pass `{output:{type:z.object(...),maxRetries:2}}` to `send`. The SDK validates the final assistant message and can request bounded corrective turns. Provider errors and missing answers fail explicitly. Corrective inference is billable.
 
+Session usage returns `TokenEvidence`, without `rated_micro_usd` or `charged_micro_usd`.
+Use `(await aex.account.usage()).model` and `aex.billing.ledger()` for authoritative money.
+Replacement evidence can reduce quantities and net charges; neither is a monotonic counter.
+Upgrade the gateway and SDK together using the [accounting cutover](../../docs/operations.md#usage-accounting-cutover).
+
 [Application endpoints](../../docs/http-tools.md) · [Browser tools](../../docs/client-browser.md) · [Managed tools](../../docs/environments.md) · [Attachments](../../docs/attachments.md) · [Billing](../../docs/billing.md)

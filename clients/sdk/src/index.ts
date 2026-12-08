@@ -11,7 +11,7 @@ export { StructuredOutputError } from "./structured-output.js";
 export type { StructuredSendOptions } from "./structured-output.js";
 import { Brain, BrainError, connectTab, type SessionInput, type CreateSession, type RuntimeTool } from "@aexhq/brain";
 import { AexSessionHandle, type SendOptions } from "./session.js";
-import type { ClientAccess, TokenUsage, Attachment, Account, Usage, ApiKey, IssuedKey, KeyInput, LoginGrantInput, LoginGrant, LoginExchange, AccountSession, Wallet, BillingSettings, LedgerPage, Topup, TopupInput, Refund, RefundInput, SyncPayment } from "./generated.js";
+import type { ClientAccess, TokenEvidence, Attachment, Account, Usage, ApiKey, IssuedKey, KeyInput, LoginGrantInput, LoginGrant, LoginExchange, AccountSession, Wallet, BillingSettings, LedgerPage, Topup, TopupInput, Refund, RefundInput, SyncPayment } from "./generated.js";
 
 export type AexConnection = { baseUrl?: string; fetch?: typeof fetch; timeoutMs?: number };
 export type AexOptions = AexConnection & { maxCostMicroUsd?: number } & (
@@ -127,7 +127,7 @@ export class Aex {
   readonly account = {
     get: (): Promise<Account> => this.request("GET", "/v1/account"),
     usage: (): Promise<Usage> => this.request("GET", "/v1/usage"),
-    modelUsage: (sessionId: string): Promise<TokenUsage> => this.request("GET", `/v1/usage/${encodeURIComponent(sessionId)}`),
+    modelUsage: (sessionId: string): Promise<TokenEvidence> => this.request("GET", `/v1/usage/${encodeURIComponent(sessionId)}`),
     logout: (): Promise<void> => this.request("DELETE", "/v1/account/session"),
     authorizeLogin: (input: LoginGrantInput): Promise<LoginGrant> => this.request("POST", "/v1/auth/grants", input),
   };

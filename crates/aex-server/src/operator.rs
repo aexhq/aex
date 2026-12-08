@@ -61,6 +61,13 @@ pub enum Operation {
         delta_micro_usd: i64,
         reason: String,
     },
+    ReviewModelUsage {
+        account: String,
+    },
+    AcceptModelUsage {
+        account: String,
+        fingerprint: String,
+    },
     Orphans,
 }
 
@@ -90,6 +97,17 @@ async fn operate(
 pub async fn execute(app: &App, operation: Operation) -> Result<Value> {
     let _operator_guard = app.operator_lock.lock().await;
     let result = match operation {
+        Operation::ReviewModelUsage { account } => {
+            require_drained(app)?;
+            crate::model_usage::cutover::review(app, &account).await?
+        }
+        Operation::AcceptModelUsage {
+            account,
+            fingerprint,
+        } => {
+            require_drained(app)?;
+            crate::model_usage::cutover::accept(app, &account, &fingerprint).await?
+        }
         Operation::RecordMeteredUsage { report } => {
             crate::billing::meter(&app.store, &report).await?;
             if report.terminal {

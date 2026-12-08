@@ -4,6 +4,7 @@ Install Rust 1.97.1, Go 1.26, Node.js 24, Python 3, Git and Docker. Start Postgr
 
 ```sh
 npm ci --ignore-scripts
+python3 -m pip install -r tests/requirements.txt
 bash tools/check.sh
 bash tools/journeys.sh
 docker build -t aex-rewrite:test .
@@ -25,5 +26,11 @@ Run the runtime on literal loopback, start `aex-server serve --config PATH`, and
 Generated Rust DTOs come from `contracts/brain.openapi.json`, checked byte-for-byte against the pinned module. Generate product schemas with `cargo run -p aex-server -- contract --output docs/generated`, then run `node tools/sdk-contracts.mjs`. Shared Brain types remain SDK imports.
 
 All affected PR checks and every main CI job gate release. The protected `storage-integration` workflow additionally requires real R2 and Modal credentials and exercises image/PDF/native and remote-browser paths. Missing credentials fail qualification. Immutable release tags bind successful main CI and protected integration results before publication.
+
+The PostgreSQL model-usage suite covers corrections, contention, replay, transaction rollback,
+UTC budgets and populated-schema cutover. `tests/model_usage_model_test.py` checks abstract
+charge bounds, conservation, receipt/cursor safety and shared-headroom arithmetic with Z3.
+Its documented atomicity, source-order and arithmetic assumptions are not a proof of the
+Rust/SQL implementation, crash durability or production capacity.
 
 [API](api.md) · [Operations](operations.md) · [Architecture](adr/README.md)

@@ -283,10 +283,10 @@ pub async fn handle(
         if !owned {
             return Err(Error::missing());
         }
-        return Ok(Json(
-            crate::model_usage::totals_for(&app.store, &account, Some(session)).await?,
-        )
-        .into_response());
+        return Ok(
+            Json(crate::model_usage::totals_for(&app.store, &account, session).await?)
+                .into_response(),
+        );
     }
     if matches!(path, "/v1/account" | "/v1/usage") {
         let row=sqlx::query("SELECT count(*) AS sessions,count(active_key) AS active_turns,coalesce(sum(retained_bytes),0)::bigint AS retained_bytes FROM sessions WHERE account=$1 AND state!='deleted'")

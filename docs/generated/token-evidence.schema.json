@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TokenEvidence",
+  "type": "object",
+  "properties": {
+    "pending_estimate_micro_usd": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "reported_input_tokens": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "reported_output_tokens": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "unmeasured_calls": {
+      "type": "integer",
+      "format": "int64"
+    }
+  },
+  "required": [
+    "reported_input_tokens",
+    "reported_output_tokens",
+    "unmeasured_calls",
+    "pending_estimate_micro_usd"
+  ]
+}
