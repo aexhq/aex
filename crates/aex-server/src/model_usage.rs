@@ -16,7 +16,7 @@ use axum::{
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::{Postgres, Row, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const MAX_OBSERVATION_AGE_MS: i64 = 5_000;
 
@@ -562,11 +562,15 @@ pub async fn reconcile(app: &App, session: &str) -> Result<()> {
         return Ok(());
     }
     let account: String = state.get("account");
+    let mut visited = HashSet::new();
     loop {
         let after: String = sqlx::query_scalar("SELECT brain_cursor FROM sessions WHERE id=$1")
             .bind(session)
             .fetch_one(&app.store.0)
             .await?;
+        if !visited.insert(after.clone()) {
+            return Err(Error::conflict("model usage cursor did not advance"));
+        }
         let page = app.brain.history(&account, session, &after).await?;
         if page.events.is_empty() {
             break;
