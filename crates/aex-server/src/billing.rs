@@ -181,8 +181,8 @@ pub(crate) async fn entry(
     delta: i64,
     description: &str,
 ) -> Result<()> {
-    let inserted = sqlx::query("INSERT INTO credit_ledger(account,kind,reference,delta,description,created) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account,kind,reference) DO NOTHING")
-        .bind(account).bind(kind).bind(reference).bind(delta).bind(description).bind(now()).execute(&mut **tx).await?;
+    let inserted = sqlx::query("INSERT INTO credit_ledger(account,kind,reference,delta,description,created) VALUES($1,$2,$3,$4,$5,floor(extract(epoch FROM transaction_timestamp()))::bigint) ON CONFLICT(account,kind,reference) DO NOTHING")
+        .bind(account).bind(kind).bind(reference).bind(delta).bind(description).execute(&mut **tx).await?;
     if inserted.rows_affected() == 0 {
         let saved = sqlx::query("SELECT delta,description FROM credit_ledger WHERE account=$1 AND kind=$2 AND reference=$3")
             .bind(account).bind(kind).bind(reference).fetch_one(&mut **tx).await?;
@@ -204,8 +204,8 @@ pub(crate) async fn entry(
 }
 
 pub(crate) async fn spent(tx: &mut Transaction<'_, Postgres>, account: &str) -> Result<i64> {
-    Ok(sqlx::query_scalar("SELECT -coalesce(sum(delta),0)::bigint FROM credit_ledger WHERE account=$1 AND kind='usage' AND created >= extract(epoch FROM (date_trunc('month',to_timestamp($2) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))::bigint")
-        .bind(account).bind(now() as f64).fetch_one(&mut **tx).await?)
+    Ok(sqlx::query_scalar("SELECT -coalesce(sum(delta),0)::bigint FROM credit_ledger WHERE account=$1 AND kind='usage' AND created >= extract(epoch FROM (date_trunc('month',transaction_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'))::bigint AND created < extract(epoch FROM ((date_trunc('month',transaction_timestamp() AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC'))::bigint")
+        .bind(account).fetch_one(&mut **tx).await?)
 }
 
 pub async fn wallet(app: &App, account: &str) -> Result<Wallet> {
@@ -346,6 +346,7 @@ pub async fn reserve_in(
         }
         return Ok(true);
     }
+    crate::model_usage::require_ready(tx, account).await?;
     let book: Pricebook = serde_json::from_str(wallet.get("document"))?;
     let amount = book
         .rates

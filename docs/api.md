@@ -1,6 +1,6 @@
 # Hosted API
 
-Aex SDK 1.0.0 composes Brain SDK 2.1.0. Shared session, executor, input and event contracts come from the pinned [Brain OpenAPI](../contracts/brain.openapi.json). Customer credentials authorize the Aex gateway; the private runtime has separate authority.
+Aex composes the pinned Brain SDK and runtime without redefining their shared session, executor, input and event contracts. See the [Brain OpenAPI](../contracts/brain.openapi.json). Customer credentials authorize the Aex gateway; the private runtime has separate authority.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -20,6 +20,12 @@ Aex SDK 1.0.0 composes Brain SDK 2.1.0. Shared session, executor, input and even
 | GET | `/health/live`, `/health/ready` | Product health |
 
 Product account, key, billing, attachment and login shapes are generated from Rust in [generated](generated/). Unsupported operations fail explicitly. Old versioned Brain session routes, Wasm uploads, host registrations and Environment preparation are retired.
+
+`GET /v1/usage` exposes authoritative account model quantities and net monetary totals.
+`GET /v1/usage/{session}` returns `TokenEvidence`, without standalone rated or charged
+amounts. Consumers of the former session monetary fields must use account usage and the
+ledger instead. See [billing](billing.md) for replacement evidence and signed monthly limits,
+and [operations](operations.md#usage-accounting-cutover) for the coordinated data upgrade.
 
 Inputs use `{type:"user.message", text, media?, key}`. Event IDs correlate accepted input and terminal execution; cursors are opaque strings. Pass them back unchanged. SSE comments have no event identity. SDK `submit()` returns acceptance; `send()` waits for that input's terminal result and returns a turn with `output`, `events`, `session` and `input_id`.
 

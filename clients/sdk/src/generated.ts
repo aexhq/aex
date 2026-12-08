@@ -248,6 +248,16 @@ export interface Account {
 }
 /**
  * This interface was referenced by `AexContracts`'s JSON-Schema
+ * via the `definition` "TokenEvidence".
+ */
+export interface TokenEvidence {
+  pending_estimate_micro_usd: number;
+  reported_input_tokens: number;
+  reported_output_tokens: number;
+  unmeasured_calls: number;
+}
+/**
+ * This interface was referenced by `AexContracts`'s JSON-Schema
  * via the `definition` "ApiKey".
  */
 export interface ApiKey {

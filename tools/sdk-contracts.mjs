@@ -1,6 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { compile } from "json-schema-to-typescript";
-const schemas = ["client-access", "client-grant-input", "composition", "tool-catalog", "upload-grant-input", "upload-grant", "attachment-limits", "attachment", "account", "usage", "api-key", "issued-key", "key-input", "login-grant-input", "login-grant", "login-exchange", "account-session", "wallet", "billing-settings", "ledger-page", "topup-input", "topup", "refund-input", "refund", "sync-payment"];
+const schemas = ["client-access", "client-grant-input", "composition", "tool-catalog", "upload-grant-input", "upload-grant", "attachment-limits", "attachment", "account", "usage", "token-evidence", "api-key", "issued-key", "key-input", "login-grant-input", "login-grant", "login-exchange", "account-session", "wallet", "billing-settings", "ledger-page", "topup-input", "topup", "refund-input", "refund", "sync-payment"];
 const root = new URL("../", import.meta.url);
 const definitions = {};
 for (const name of schemas) {

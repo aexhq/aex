@@ -19,9 +19,9 @@ fn sessions(app: &App, enforcement: bool) -> impl Stream<Item = Result<(String, 
         let Some(until) = sqlx::query_scalar::<_, Option<String>>("SELECT max(id) FROM sessions")
             .fetch_one(&app.store.0).await? else { return; };
         let query = if enforcement {
-            "SELECT s.id,s.account FROM sessions s JOIN wallets w ON w.account=s.account JOIN pricebooks p ON p.id=w.pricebook WHERE s.id>$1 AND s.id<=$2 AND s.runtime='brain' AND s.state='owned' AND NOT s.model_complete AND p.document::jsonb->'rates' ? 'model_tokens' ORDER BY s.id LIMIT 32"
+            "SELECT s.id,s.account FROM sessions s JOIN wallets w ON w.account=s.account JOIN pricebooks p ON p.id=w.pricebook WHERE s.id>$1 AND s.id<=$2 AND s.runtime='brain' AND s.state='owned' AND NOT s.model_complete AND p.document::jsonb->'rates' ? 'model_tokens' AND NOT EXISTS(SELECT 1 FROM model_usage_cutovers c WHERE c.account=s.account AND c.accepted_fingerprint IS NULL) ORDER BY s.id LIMIT 32"
         } else {
-            "SELECT id,account FROM sessions WHERE id>$1 AND id<=$2 AND runtime='brain' AND state!='deleted' AND NOT model_complete ORDER BY id LIMIT 32"
+            "SELECT s.id,s.account FROM sessions s WHERE s.id>$1 AND s.id<=$2 AND s.runtime='brain' AND s.state!='deleted' AND NOT s.model_complete AND NOT EXISTS(SELECT 1 FROM model_usage_cutovers c WHERE c.account=s.account AND c.accepted_fingerprint IS NULL) ORDER BY s.id LIMIT 32"
         };
         let mut after = String::new();
         loop {

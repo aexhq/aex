@@ -31,8 +31,8 @@ publish a new ID and obtain account acceptance. Existing work retains its accept
 Settle outstanding legacy turns before accepting a token offer, preventing overlapping
 duration and token charges during that transition.
 
-For each resource, rating computes `floor(cumulative_units * micro_usd / units)` and debits only the
-change since the previous observation. The account lock serializes capacity, credits, refunds and
+Rating computes `floor(cumulative_units * micro_usd / units)`. Token quantities accumulate per
+account and pricebook; other meters accumulate per resource. The account lock serializes capacity, credits, refunds and
 admission. The append-only ledger is the balance history; reservations account for held funds.
 Available credits equal balance minus reserved credits and estimated pending token charges.
 Estimates are labelled separately and are not settled charges. Disputes may leave a negative balance.
@@ -42,6 +42,25 @@ background and compaction calls. Cached input and reasoning subtotals are not ad
 No-model activations have no token charge. Missing usage remains unknown; predictions are
 never settled as actual consumption. Known partial usage can be charged after interruption.
 Rating is cumulative per account and pricebook, so small calls retain fractional charges.
+
+The latest valid snapshot replaces earlier evidence, even after a request finishes. Once a
+physical attempt is observed, only physical attempts count for that request; its logical
+aggregate is not added. Each basis keeps its captured start-time prices, including an
+unpriced preview basis. Started attempts contribute estimates, not settled consumption.
+Missing or withdrawn quantities remain unknown rather than being treated as measured zero.
+
+Corrections append ledger entries. An upward rating change can collect only that increment
+within current headroom. A downward change first removes uncollected excess, then returns any
+net paid amount above the corrected rating. A bucket rated at 10 with 4 paid returns nothing
+when corrected to 7, and returns 1 when corrected to 3. Credits go to the Aex wallet; they are
+not automatic cash refunds. Topups, unchanged evidence and replay never collect an absorbed
+tail. A later genuine upward correction can collect its new increment.
+
+The monthly limit caps **signed net usage charges**, not gross debits. Usage credits and
+debits post in the processing UTC month without rewriting an earlier month's ledger.
+`spent_this_month_micro_usd` can therefore be negative. A $100 usage credit in a month with
+a $10 net limit permits up to $110 of new debits, still subject to available funds and holds.
+Limit checks and ledger entries use the same PostgreSQL transaction timestamp.
 
 Aex observes Brain's public Events asynchronously and requests interruption near the wallet
 or monthly UTC spending limit. It estimates unfinished work using request size, recent
@@ -83,10 +102,15 @@ if infrastructure cleanup completes late.
 | POST | `/v1/billing/sync` | Account session; retrieve and reconcile an existing Stripe object |
 | POST | `/v1/webhooks/stripe` | Stripe signature over the raw body |
 
-`aex.account.usage()` includes lifetime reported token totals, charges, pending estimates
-and calls with incomplete usage. `aex.account.modelUsage(sessionId)` returns the same model
-accounting for one owned session, including after deletion. Use `aex usage [session-id]`
-in the CLI. Billing responses include the accepted rates as well as the current offer.
+`(await aex.account.usage()).model` includes current cumulative reported quantities, rated amounts,
+net paid charges, pending estimates and calls with incomplete usage. These quantities and
+amounts can decrease after a correction. The immutable ledger retains all posted changes.
+`aex.account.modelUsage(sessionId)` returns `TokenEvidence`: reported quantities,
+incompleteness and pending estimates for one owned session, including after deletion.
+It has no `rated_micro_usd` or `charged_micro_usd`: account-level rounding and credits cannot
+be attributed independently to one session. Use `aex usage` for authoritative account money
+and `aex usage SESSION_ID` for session evidence. Billing responses include accepted rates
+as well as the current offer.
 
 The SDK exposes billing operations under `aex.billing`. CLI equivalents include `aex billing`,
 `aex billing ledger`, `aex billing set PRICEBOOK MICRO_USD`, `aex billing topup CENTS KEY`, and

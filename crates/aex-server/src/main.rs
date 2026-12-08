@@ -141,6 +141,10 @@ async fn main() -> anyhow::Result<()> {
                 ),
                 ("usage", schemars::schema_for!(aex_server::account::Usage)),
                 (
+                    "token-evidence",
+                    schemars::schema_for!(aex_server::model_usage::TokenEvidence),
+                ),
+                (
                     "key-input",
                     schemars::schema_for!(aex_server::account::KeyInput),
                 ),

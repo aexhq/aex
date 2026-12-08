@@ -34,6 +34,10 @@ The secret is shown only once.
 Results are JSON on stdout; errors and login progress go to stderr. Account logins expire after
 seven days; run `aex login` again. Use `--no-browser` to print the login URL instead.
 
+`aex usage` includes authoritative account model costs. `aex usage SESSION_ID` reports
+token evidence and pending estimates, without standalone rated or charged amounts.
+Usage corrections can reduce quantities and net charges; use the ledger for posted history.
+
 ## Billing
 
 `aex billing ledger`, `aex billing topups` and `aex billing refunds` show account history.
